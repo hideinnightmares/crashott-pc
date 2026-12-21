@@ -2054,13 +2054,27 @@ static int RunLauncher(int argc, char** argv)
     std::string distGame;
     // A --game that isn't a compatible dump (a Relaunch always passes a checked one): asked again.
     auto given = std::find_if(pathArgs.begin(), pathArgs.end(), [](const char* a) { return strcmp(a, "--game") == 0; });
-    if (given != pathArgs.end() && given + 1 != pathArgs.end() && !g_inst.autoStart && !CheckDump(fs::path(*(given + 1))).Ok())
+    if (given != pathArgs.end() && given + 1 != pathArgs.end())
     {
-        fs::path chosen = AskForDump(nullptr);
-        if (chosen.empty())
-            return 0;
-        distGame = Ansi(chosen.wstring());
-        *(given + 1) = distGame.data();
+        fs::path givenPath(*(given + 1));
+        if (IsIsoPath(givenPath))
+        {
+            DumpProblem isoProblem;
+            fs::path extracted = ResolveIsoIfNeeded(givenPath, nullptr, InstallerPt(), isoProblem);
+            if (!extracted.empty())
+            {
+                distGame = Ansi(extracted.wstring());
+                *(given + 1) = distGame.data();
+            }
+        }
+        if (!g_inst.autoStart && !CheckDump(fs::path(*(given + 1))).Ok())
+        {
+            fs::path chosen = AskForDump(nullptr);
+            if (chosen.empty())
+                return 0;
+            distGame = Ansi(chosen.wstring());
+            *(given + 1) = distGame.data();
+        }
     }
     if (std::none_of(pathArgs.begin(), pathArgs.end(), [](const char* a) { return strcmp(a, "--game") == 0; }))
     {

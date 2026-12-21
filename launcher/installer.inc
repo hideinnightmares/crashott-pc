@@ -71,6 +71,8 @@ int AskButtons(const char* title, const std::string& text, std::initializer_list
 }
 #endif
 
+#include "xiso.inc"
+
 // --- the game dump --------------------------------------------------------------------------
 // Asked for before the window opens (AskForDump, from WinMain): the screen is drawn with the art
 // of that dump, so without one it would open plain. A dump is compatible when it has the files the
@@ -155,15 +157,54 @@ DumpProblem CheckDump(const fs::path& folder)
 fs::path FindDumpIn(const fs::path& chosen)
 {
     std::error_code error;
+    if (IsIsoPath(chosen))
+        return chosen;
+    if (fs::is_regular_file(chosen, error))
+        return chosen.parent_path();
     if (fs::is_regular_file(chosen / L"default.xex", error))
         return chosen;
     for (const auto& entry : fs::directory_iterator(chosen, error))
         if (entry.is_directory(error) && fs::is_regular_file(entry.path() / L"default.xex", error))
             return entry.path();
+    // If a folder contains an Xbox 360 .iso, detect it too.
+    for (const auto& entry : fs::directory_iterator(chosen, error))
+        if (IsIsoPath(entry.path()))
+            return entry.path();
     return chosen;
 }
 
-// Asks for the game folder until a compatible one is chosen; empty if the player gives up.
+// If `picked` is an Xbox 360 .iso, validates it (fast XDVDFS + default.xex SHA-256 check) and extracts it
+// into a sibling folder (reusing an already-extracted valid copy if present).
+fs::path ResolveIsoIfNeeded(const fs::path& picked, HWND owner, bool pt, DumpProblem& outProblem)
+{
+    if (!IsIsoPath(picked))
+        return picked;
+    XisoArchive arc;
+    std::string errEn, errPt;
+    if (!InspectXiso(picked, arc, errEn, errPt))
+    {
+        outProblem.en[0] = errEn;
+        outProblem.pt[0] = errPt;
+        return {};
+    }
+    fs::path outDir = DefaultIsoExtractDir(picked);
+    if (CheckDump(outDir).Ok())
+    {
+        Log("[setup] reusing already-extracted ISO folder: %s", Narrow(outDir.wstring()).c_str());
+        return outDir;
+    }
+    Log("[setup] extracting Xbox 360 ISO %s -> %s", Narrow(picked.wstring()).c_str(), Narrow(outDir.wstring()).c_str());
+    if (!ExtractXisoArchive(picked, arc, outDir, owner, pt, errEn, errPt))
+    {
+        outProblem.en[0] = errEn;
+        outProblem.pt[0] = errPt;
+        return {};
+    }
+    outProblem = CheckDump(outDir);
+    return outProblem.Ok() ? outDir : fs::path();
+}
+
+// Asks for the game ISO or extracted folder until a compatible one is chosen; empty if the player gives up.
 fs::path AskForDump(HWND owner)
 {
 #ifndef _WIN32
@@ -173,31 +214,44 @@ fs::path AskForDump(HWND owner)
     fs::path chosen;
     for (;;)
     {
-        fs::path picked = plat::PickFolder(pt ? "Escolha a pasta do seu Crash of the Titans (Xbox 360): a que tem default.xex e default.rcf"
-                                              : "Choose the folder of your Crash of the Titans (Xbox 360): the one with default.xex and default.rcf");
+        fs::path picked = plat::PickFolder(pt ? "Escolha a pasta do seu Crash of the Titans (Xbox 360): a que tem o .ISO ou default.xex"
+                                              : "Choose the folder of your Crash of the Titans (Xbox 360): the one with your .ISO or default.xex");
         if (!picked.empty())
             picked = FindDumpIn(picked);
         if (picked.empty())
         {
-            std::string text = pt ? "O instalador precisa da pasta do seu Crash of the Titans (Xbox 360) para continuar: o jogo é montado a "
-                                    "partir dela, e nenhum arquivo do jogo vem no instalador.\n\nEscolher a pasta agora?"
-                                  : "The installer needs the folder of your Crash of the Titans (Xbox 360) to go on: the game is built from "
-                                    "it, and no game file comes with the installer.\n\nChoose the folder now?";
+            std::string text = pt ? "O instalador precisa do .ISO ou da pasta do seu Crash of the Titans (Xbox 360) para continuar: o jogo é montado a "
+                                    "partir dela, e nenhum arquivo do jogo vem no instalador.\n\nEscolher agora?"
+                                  : "The installer needs the .ISO or folder of your Crash of the Titans (Xbox 360) to go on: the game is built from "
+                                    "it, and no game file comes with the installer.\n\nChoose now?";
             if (AskButtons(caption, text, { pt ? "Escolher" : "Choose", pt ? "Sair" : "Quit" }) != 0)
                 break;
             continue;
         }
-        DumpProblem problem = CheckDump(picked);
-        if (problem.Ok())
+        DumpProblem problem;
+        if (IsIsoPath(picked))
         {
-            chosen = picked;
-            break;
+            fs::path extracted = ResolveIsoIfNeeded(picked, owner, pt, problem);
+            if (!extracted.empty())
+            {
+                chosen = extracted;
+                break;
+            }
+        }
+        else
+        {
+            problem = CheckDump(picked);
+            if (problem.Ok())
+            {
+                chosen = picked;
+                break;
+            }
         }
         const std::string* lines = pt ? problem.pt : problem.en;
         std::string text = picked.string() + "\n\n" + lines[0] + (lines[1].empty() ? "" : "\n" + lines[1]) +
-                           (pt ? "\n\nEscolha a pasta com os arquivos do seu disco do jogo (default.xex, default.rcf, english.rcf, "
+                           (pt ? "\n\nEscolha o .ISO do disco ou a pasta extraída (default.xex, default.rcf, english.rcf, "
                                  "sound1.rcf, sound2.rcf e shaders/)."
-                               : "\n\nChoose the folder with the files of your game disc (default.xex, default.rcf, english.rcf, "
+                               : "\n\nChoose your Xbox 360 .ISO file or the extracted folder (default.xex, default.rcf, english.rcf, "
                                  "sound1.rcf, sound2.rcf and shaders/).");
         if (AskButtons(caption, text, { pt ? "Tentar de novo" : "Retry", pt ? "Cancelar" : "Cancel" }, true) != 0)
             break;
@@ -217,10 +271,17 @@ fs::path AskForDump(HWND owner)
         {
             DWORD options = 0;
             dialog->GetOptions(&options);
-            dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-            dialog->SetTitle(pt ? L"Escolha a pasta do seu Crash of the Titans (Xbox 360): a que tem default.xex e default.rcf"
-                                : L"Choose the folder of your Crash of the Titans (Xbox 360): the one with default.xex and default.rcf");
-            dialog->SetOkButtonLabel(pt ? L"Usar esta pasta" : L"Use this folder");
+            dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+            const COMDLG_FILTERSPEC filters[] = {
+                { pt ? L"Crash of the Titans (.iso ou default.xex)" : L"Crash of the Titans (.iso or default.xex)", L"*.iso;*.xiso;default.xex" },
+                { pt ? L"Imagem ISO de Xbox 360 (*.iso)" : L"Xbox 360 ISO Image (*.iso)", L"*.iso;*.xiso" },
+                { pt ? L"Pasta extraída (default.xex)" : L"Extracted folder (default.xex)", L"default.xex" },
+            };
+            dialog->SetFileTypes(3, filters);
+            dialog->SetFileTypeIndex(1);
+            dialog->SetTitle(pt ? L"Escolha o arquivo .ISO do Crash of the Titans (Xbox 360) ou o default.xex da pasta extraída"
+                                : L"Select your Crash of the Titans (Xbox 360) .ISO file or default.xex from an extracted folder");
+            dialog->SetOkButtonLabel(pt ? L"Selecionar" : L"Select");
             if (dialog->Show(owner) == S_OK)
             {
                 IShellItem* item = nullptr;
@@ -237,26 +298,39 @@ fs::path AskForDump(HWND owner)
         }
         if (picked.empty())
         {
-            std::wstring text = pt ? L"O instalador precisa da pasta do seu Crash of the Titans (Xbox 360) para continuar: o jogo é montado a "
-                                     L"partir dela, e nenhum arquivo do jogo vem no instalador.\n\nEscolher a pasta agora?"
-                                   : L"The installer needs the folder of your Crash of the Titans (Xbox 360) to go on: the game is built from "
-                                     L"it, and no game file comes with the installer.\n\nChoose the folder now?";
+            std::wstring text = pt ? L"O instalador precisa do arquivo .ISO (Xbox 360) ou do default.xex do seu Crash of the Titans para continuar: o jogo é montado a "
+                                     L"partir dele, e nenhum arquivo do jogo vem no instalador.\n\nEscolher agora?"
+                                   : L"The installer needs your Crash of the Titans (Xbox 360) .ISO file or extracted default.xex to go on: the game is built from "
+                                     L"it, and no game file comes with the installer.\n\nSelect it now?";
             if (MessageBoxW(owner, text.c_str(), caption, MB_YESNO | MB_ICONQUESTION) != IDYES)
                 break;
             continue;
         }
-        DumpProblem problem = CheckDump(picked);
-        if (problem.Ok())
+        DumpProblem problem;
+        if (IsIsoPath(picked))
         {
-            chosen = picked;
-            break;
+            fs::path extracted = ResolveIsoIfNeeded(picked, owner, pt, problem);
+            if (!extracted.empty())
+            {
+                chosen = extracted;
+                break;
+            }
+        }
+        else
+        {
+            problem = CheckDump(picked);
+            if (problem.Ok())
+            {
+                chosen = picked;
+                break;
+            }
         }
         const std::string* lines = pt ? problem.pt : problem.en;
         std::wstring text = Widen(Narrow(picked.wstring()) + "\n\n" + lines[0] + (lines[1].empty() ? "" : "\n" + lines[1])) +
-                            (pt ? L"\n\nEscolha a pasta com os arquivos do seu disco do jogo (default.xex, default.rcf, english.rcf, "
-                                  L"sound1.rcf, sound2.rcf e shaders\\)."
-                                : L"\n\nChoose the folder with the files of your game disc (default.xex, default.rcf, english.rcf, "
-                                  L"sound1.rcf, sound2.rcf and shaders\\).");
+                            (pt ? L"\n\nEscolha o arquivo .ISO do Crash of the Titans (Xbox 360) ou o default.xex da pasta extraída "
+                                  L"(com default.rcf, english.rcf, sound1.rcf, sound2.rcf e shaders\\)."
+                                : L"\n\nSelect the Crash of the Titans (Xbox 360) .ISO file or default.xex inside an extracted folder "
+                                  L"(with default.rcf, english.rcf, sound1.rcf, sound2.rcf and shaders\\).");
         if (MessageBoxW(owner, text.c_str(), caption, MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY)
             break;
     }
