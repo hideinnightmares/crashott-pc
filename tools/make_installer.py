@@ -63,6 +63,14 @@ THIRDPARTY = [
     ("dlss", "thirdparty/dlss/bin/nvngx_dlss.dll", ROOT / "thirdparty" / "dlss" / "bin" / "nvngx_dlss.dll"),
     ("dlss", "thirdparty/dlss/bin/CrashDlss.dll", ROOT / "build" / "CrashDlss.dll"),
 ]
+# Optional Epic Online Services (EOS) files: bundled automatically when present locally so the installed
+# build gets zero-config Epic P2P online rooms out of the box (never committed to git).
+OPTIONAL_EOS = [
+    ("base", "thirdparty/eos/Include", ROOT / "thirdparty" / "eos" / "Include"),
+    ("base", "thirdparty/eos/Bin/EOSSDK-Win64-Shipping.dll", ROOT / "thirdparty" / "eos" / "Bin" / "EOSSDK-Win64-Shipping.dll"),
+    ("base", "config/eos.toml", ROOT / "config" / "eos.toml"),
+    ("base", "config/eos_local.h", ROOT / "config" / "eos_local.h"),
+]
 SKIP_PARTS = {"__pycache__", "_unpack"}
 # What the install needs of the repository: the build (CMake, the runtime, the launcher, the
 # recompiler's config and patch), the play folder (languages, licenses) and setup.py's tools.
@@ -132,7 +140,7 @@ def worktree_files():
     return {n: ROOT / n for n in names if n and (ROOT / n).is_file()}
 
 
-def collect(worktree=False, thirdparty=None):
+def collect(worktree=False, thirdparty=None, include_eos=True):
     """[(component, path, bytes or Path)] of everything in the payload. thirdparty: THIRDPARTY, or the
     Linux list of tools/make_appimage.py."""
     if worktree:
@@ -171,6 +179,16 @@ def collect(worktree=False, thirdparty=None):
             for f in sorted(source.rglob("*")):
                 if f.is_file():
                     entries.append((part, f"{target}/{f.relative_to(source).as_posix()}", f))
+    if include_eos and (ROOT / "thirdparty" / "eos" / "Include" / "eos_sdk.h").is_file() and (ROOT / "thirdparty" / "eos" / "Bin" / "EOSSDK-Win64-Shipping.dll").is_file():
+        for part, target, source in OPTIONAL_EOS:
+            if not source.exists():
+                continue
+            if source.is_file():
+                entries.append((part, target, source))
+            else:
+                for f in sorted(source.rglob("*")):
+                    if f.is_file():
+                        entries.append((part, f"{target}/{f.relative_to(source).as_posix()}", f))
     # Similar files next to each other compress better; each component in chunks of its own.
     entries = [e for e in entries if e[0]]
     entries.sort(key=lambda e: (ORDER[e[0]], Path(e[1]).suffix.lower(), e[1]))
@@ -189,6 +207,7 @@ def main():
     p.add_argument("--stub", default=str(ROOT / "build" / "CrashSetup.exe"), help="o CrashSetup.exe compilado (padrão: build\\CrashSetup.exe)")
     p.add_argument("--out", help="o exe de saída (padrão: release\\<tag>\\CrashSetup-<tag>.exe)")
     p.add_argument("--worktree", action="store_true", help="leva a árvore de trabalho (arquivos não ignorados) em vez do HEAD: testes")
+    p.add_argument("--no-eos", action="store_true", help="não embutir thirdparty/eos e config/eos.* no instalador")
     args = p.parse_args()
     stub = Path(args.stub)
     if not stub.is_file():
@@ -196,7 +215,7 @@ def main():
     out = Path(args.out) if args.out else ROOT / "release" / args.tag / f"CrashSetup-{args.tag}.exe"
     out.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
-    entries = collect(args.worktree)
+    entries = collect(args.worktree, include_eos=not args.no_eos)
 
     # The raw stream, cut into chunks: [(component, [(entry index, offset in file, length)])].
     lines = ["CRASHRECOMP-PAYLOAD 1", f"tag {args.tag}"]
