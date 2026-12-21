@@ -244,6 +244,8 @@ namespace
         // by slot: where the sender's player was when it sent its pad (its machine moves it: the others
         // correct their copy to it, CorrectRemotePlayers), and whether it was in play
         float remotePos[mp::MAX_PLAYERS][3]{};
+        float remoteVel[mp::MAX_PLAYERS][3]{};        // by slot: smoothed velocity from consecutive remotePos packets
+        bool remoteIdleSteer[mp::MAX_PLAYERS]{};      // by slot: hysteresis latch for idle Steer catch-up
         bool remoteInPlay[mp::MAX_PLAYERS]{};
         bool remoteRiding[mp::MAX_PLAYERS]{};
         uint64_t remoteNotRidingSince[mp::MAX_PLAYERS]{};
@@ -259,6 +261,8 @@ namespace
         uint64_t quietUntil = 0;
         uint64_t remotePadAt[mp::MAX_PLAYERS]{}, padSequence[mp::MAX_PLAYERS]{}, padPackets = 0;
         XINPUT_GAMEPAD lastSentPad{};
+        float lastSentForward[2]{};
+        float lastSentPos[3]{};
         uint64_t lastPadSend = 0, sentPadSequence = 0;
         float snap = 1.0f;  // a remote player's position error corrected through the physics
         uint32_t lookDone[mp::MAX_PLAYERS] = {};  // the players' drawables whose colour was set (by local index)
@@ -1073,6 +1077,7 @@ namespace
                 return;  // not that player's machine
             if (sequence <= n.padSequence[slot] && n.padSequence[slot] - sequence < 1000)
                 return;  // late or duplicated
+            uint64_t now = mp::NowMs();
             n.padSequence[slot] = sequence;
             uint16_t before = n.remotePad[slot].wButtons;
             memcpy(&n.remotePad[slot], buffer + 12, sizeof(XINPUT_GAMEPAD));
@@ -1083,20 +1088,45 @@ namespace
             }
             if (got >= int(PAD_PACKET))
             {
+                float newPos[3];
                 for (int i = 0; i < 3; ++i)
                 {
                     uint32_t bits = Get32(buffer + 20 + sizeof(XINPUT_GAMEPAD) + i * 4);
-                    memcpy(&n.remotePos[slot][i], &bits, 4);
+                    memcpy(&newPos[i], &bits, 4);
                 }
                 uint32_t flags = Get32(buffer + 32 + sizeof(XINPUT_GAMEPAD));
-                n.remoteInPlay[slot] = (flags & 1) != 0;
-                n.remoteRiding[slot] = (flags & 2) != 0;
-                n.remotePosAt[slot] = mp::NowMs();
+                bool newInPlay = (flags & 1) != 0;
+                bool newRiding = (flags & 2) != 0;
+                uint64_t prevAt = n.remotePosAt[slot];
+                uint64_t dtMs = prevAt && now > prevAt ? now - prevAt : 0;
+                if (newInPlay && n.remoteInPlay[slot] && newRiding == n.remoteRiding[slot] && dtMs >= 10 && dtMs <= 250)
+                {
+                    float invDt = 1000.0f / float(dtMs);
+                    float vx = (newPos[0] - n.remotePos[slot][0]) * invDt;
+                    float vy = (newPos[1] - n.remotePos[slot][1]) * invDt;
+                    float vz = (newPos[2] - n.remotePos[slot][2]) * invDt;
+                    if (vx * vx + vz * vz <= 18.0f * 18.0f)
+                    {
+                        n.remoteVel[slot][0] = n.remoteVel[slot][0] * 0.5f + vx * 0.5f;
+                        n.remoteVel[slot][1] = n.remoteVel[slot][1] * 0.5f + vy * 0.5f;
+                        n.remoteVel[slot][2] = n.remoteVel[slot][2] * 0.5f + vz * 0.5f;
+                    }
+                    else
+                        memset(n.remoteVel[slot], 0, sizeof(n.remoteVel[slot]));
+                }
+                else if (!newInPlay || !prevAt || now - prevAt > 250 || newRiding != n.remoteRiding[slot])
+                {
+                    memset(n.remoteVel[slot], 0, sizeof(n.remoteVel[slot]));
+                }
+                memcpy(n.remotePos[slot], newPos, sizeof(newPos));
+                n.remoteInPlay[slot] = newInPlay;
+                n.remoteRiding[slot] = newRiding;
+                n.remotePosAt[slot] = now;
             }
             if (mp::Trace() && n.remotePad[slot].wButtons != before)
-                Log("[mp] pad in t=%llu slot %u buttons %04X", (unsigned long long)mp::NowMs(), slot + 1,
+                Log("[mp] pad in t=%llu slot %u buttons %04X", (unsigned long long)now, slot + 1,
                     n.remotePad[slot].wButtons);
-            n.remotePadAt[slot] = mp::NowMs();
+            n.remotePadAt[slot] = now;
             n.padPackets++;
             if (n.role == Role::Host)
                 n.clients[slot] = from;
@@ -1510,7 +1540,12 @@ namespace
         HostTestTeleport(ctx, base);
         uint64_t now = mp::NowMs();
         n.frames++;
-        if (now - n.lastSend < uint64_t(1000 / n.hz))
+        // Subtract 3 ms tolerance so a 30 FPS host (32-34 ms integer frame ticks) sends at a steady
+        // 30 Hz instead of skipping every second frame when a frame lands on 32 ms.
+        uint64_t interval = n.hz > 0 ? uint64_t(1000 / n.hz) : 33;
+        if (interval > 4)
+            interval -= 3;
+        if (now - n.lastSend < interval)
             return;
         n.lastSend = now;
         bool full = now - n.lastFull >= 1000;
@@ -2018,9 +2053,12 @@ namespace mp
         return true;
     }
 
-    // A remote player's copy here more than STEER_FROM off (on the ground) from where its machine has it walks
-    // there on its stick (Steer, RemotePad); past TELEPORT_PAST it is teleported (CorrectRemotePlayers).
-    constexpr float STEER_FROM = 0.3f, TELEPORT_PAST = 4.0f;
+    // A remote player's copy here off (on the ground) from where its machine has it walks there on its
+    // stick (Steer, RemotePad); past TELEPORT_PAST it is teleported (CorrectRemotePlayers). While moving,
+    // Steer extrapolates remotePos by recent velocity and uses a wider deadzone + smooth ramp so normal
+    // packet latency never brakes a running Crash or triggers locomotion blend chatter. While idle,
+    // hysteresis (start past IDLE_STEER_START, stop within IDLE_STEER_STOP) prevents start/stop jitter.
+    constexpr float MOVE_STEER_FROM = 0.65f, IDLE_STEER_START = 0.45f, IDLE_STEER_STOP = 0.18f, TELEPORT_PAST = 4.0f;
     // After a cutscene: the game places players 1 and 2, then Gather (mp_players.cpp, +500 ms) the others.
     constexpr uint64_t CUTSCENE_QUIET_MS = 1500;
 
@@ -2192,19 +2230,8 @@ namespace mp
         // The peer runs this player on the same pad; pause stays local (no START / BACK).
         XINPUT_GAMEPAD pad = *static_cast<const XINPUT_GAMEPAD*>(padBytes);
         pad.wButtons &= ~(0x0010 | 0x0020);
-        uint64_t now = NowMs();
-        if (!poll || (!memcmp(&pad, &n.lastSentPad, sizeof(pad)) && now - n.lastPadSend < 50))
+        if (!poll)
             return;
-        if (Trace() && pad.wButtons != n.lastSentPad.wButtons)
-            Log("[mp] pad out t=%llu buttons %04X", (unsigned long long)now, pad.wButtons);
-        n.lastSentPad = pad;
-        n.lastPadSend = now;
-        std::vector<uint8_t> packet;
-        Put32(packet, INPUT_MAGIC);
-        Put32(packet, n.slot);
-        Put32(packet, uint32_t(++n.sentPadSequence));
-        const uint8_t* raw = reinterpret_cast<const uint8_t*>(&pad);
-        packet.insert(packet.end(), raw, raw + sizeof(pad));
         float forward[2] = {0, 0};
         CameraForward(forward[0], forward[1]);
         float where[3];
@@ -2215,6 +2242,43 @@ namespace mp
             inPlay = n.myInPlay;
             riding = n.myRiding;
         }
+        uint64_t now = NowMs();
+        uint64_t elapsed = now - n.lastPadSend;
+        bool buttonsChanged = pad.wButtons != n.lastSentPad.wButtons ||
+                              pad.bLeftTrigger != n.lastSentPad.bLeftTrigger ||
+                              pad.bRightTrigger != n.lastSentPad.bRightTrigger;
+        bool padChanged = buttonsChanged || memcmp(&pad, &n.lastSentPad, sizeof(pad)) != 0;
+        bool stickActive = pad.sThumbLX != 0 || pad.sThumbLY != 0;
+        bool camChanged = std::abs(forward[0] - n.lastSentForward[0]) + std::abs(forward[1] - n.lastSentForward[1]) > 0.002f;
+        bool posChanged = std::abs(where[0] - n.lastSentPos[0]) + std::abs(where[1] - n.lastSentPos[1]) +
+                          std::abs(where[2] - n.lastSentPos[2]) > 0.01f;
+        // Send button/trigger edges immediately; while moving or rotating the camera (even with a steady
+        // stick or WASD), send every frame up to ~60 Hz (14 ms min) so the peer never sees 15-20 Hz
+        // stepped camera axes or stale positions; when completely idle, keep the 50 ms heartbeat.
+        bool shouldSend = false;
+        if (buttonsChanged)
+            shouldSend = true;
+        else if (padChanged)
+            shouldSend = elapsed >= 8;
+        else if (stickActive || camChanged || posChanged)
+            shouldSend = elapsed >= 14;
+        else
+            shouldSend = elapsed >= 50;
+        if (!shouldSend)
+            return;
+        if (Trace() && pad.wButtons != n.lastSentPad.wButtons)
+            Log("[mp] pad out t=%llu buttons %04X", (unsigned long long)now, pad.wButtons);
+        n.lastSentPad = pad;
+        n.lastSentForward[0] = forward[0];
+        n.lastSentForward[1] = forward[1];
+        memcpy(n.lastSentPos, where, sizeof(where));
+        n.lastPadSend = now;
+        std::vector<uint8_t> packet;
+        Put32(packet, INPUT_MAGIC);
+        Put32(packet, n.slot);
+        Put32(packet, uint32_t(++n.sentPadSequence));
+        const uint8_t* raw = reinterpret_cast<const uint8_t*>(&pad);
+        packet.insert(packet.end(), raw, raw + sizeof(pad));
         for (float f : {forward[0], forward[1], where[0], where[1], where[2]})
         {
             uint32_t bits;
@@ -2225,26 +2289,70 @@ namespace mp
         SendToPeers(n, packet.data(), packet.size());
     }
 
-    // A remote player's copy here more than STEER_FROM off (on the ground) from where its machine has it, and
-    // up to TELEPORT_PAST: a walk there, as a world stick (x, z; full = 32767), slower close to it. Its
-    // machine's position comes with its pad (n.remotePos); padMutex held.
-    bool Steer(Net& n, uint32_t slot, uint32_t index, float out[2])
+    // A remote player's copy here off (on the ground) from where its machine has it, up to TELEPORT_PAST:
+    // a world stick correction (x, z; full = 32767). Its machine's position comes with its pad (n.remotePos);
+    // padMutex held.
+    bool Steer(Net& n, uint32_t slot, uint32_t index, bool moving, float out[2])
     {
+        uint64_t now = NowMs();
         uint64_t at = n.remotePosAt[slot];
-        if (!n.remoteInPlay[slot] || !at || NowMs() - at > 1000 || !mp::PlayerOnFoot(index) || mp::HitpointsHeld(index) ||
-            cutscenes::CutscenePlaying() || NowMs() < n.quietUntil)
+        if (!n.remoteInPlay[slot] || !at || now - at > 1000 || !mp::PlayerOnFoot(index) || mp::HitpointsHeld(index) ||
+            cutscenes::CutscenePlaying() || now < n.quietUntil)
+        {
+            n.remoteIdleSteer[slot] = false;
             return false;
+        }
         uint32_t ridingTitan = JackedTitanOfPlayer(n, index);
         if (n.remoteRiding[slot] != (ridingTitan != 0))
+        {
+            n.remoteIdleSteer[slot] = false;
             return false;
+        }
         uint32_t actor = ridingTitan ? ridingTitan : PlayerActor(index), xf = actor ? LoadBE32(actor + 44) : 0;
         if (!GuestPointer(xf))
+        {
+            n.remoteIdleSteer[slot] = false;
             return false;
-        float dx = n.remotePos[slot][0] - LoadF(xf + 48), dz = n.remotePos[slot][2] - LoadF(xf + 56);
+        }
+        float tx = n.remotePos[slot][0], tz = n.remotePos[slot][2];
+        if (moving)
+        {
+            // Extrapolate along smoothed velocity for the packet age (clamped to 80 ms) so normal
+            // network/frame latency does not leave remotePos behind and pull against a running Crash.
+            float age = std::clamp(float(now - at) * 0.001f, 0.0f, 0.08f);
+            tx += n.remoteVel[slot][0] * age;
+            tz += n.remoteVel[slot][2] * age;
+        }
+        float dx = tx - LoadF(xf + 48), dz = tz - LoadF(xf + 56);
         float d = std::sqrt(dx * dx + dz * dz);
-        if (d <= STEER_FROM || d > TELEPORT_PAST)
+        if (d > TELEPORT_PAST)
+        {
+            n.remoteIdleSteer[slot] = false;
             return false;
-        float speed = std::clamp(d / 1.5f, 0.4f, 1.0f) * 32767.0f;
+        }
+        if (moving)
+        {
+            n.remoteIdleSteer[slot] = false;
+            if (d <= MOVE_STEER_FROM)
+                return false;
+            // Smooth linear ramp from 0 at MOVE_STEER_FROM to 0.55 full stick at 2.5 units off:
+            // gently guides drift without an abrupt stick step that restarts run/walk blends.
+            float speed = std::clamp((d - MOVE_STEER_FROM) / 1.85f, 0.0f, 1.0f) * 0.55f * 32767.0f;
+            out[0] = dx / d * speed, out[1] = dz / d * speed;
+            return true;
+        }
+        if (!n.remoteIdleSteer[slot])
+        {
+            if (d <= IDLE_STEER_START)
+                return false;
+            n.remoteIdleSteer[slot] = true;
+        }
+        else if (d <= IDLE_STEER_STOP)
+        {
+            n.remoteIdleSteer[slot] = false;
+            return false;
+        }
+        float speed = std::clamp((d - 0.10f) / 1.5f, 0.28f, 1.0f) * 32767.0f;
         out[0] = dx / d * speed, out[1] = dz / d * speed;
         return true;
     }
@@ -2279,12 +2387,13 @@ namespace mp
                 wx = sx * fz + sy * fx, wz = -sx * fx + sy * fz;  // stick.x * right + stick.y * forward
             }
             // Off from where its machine has it: the stick walks it there (Steer), no teleport (CorrectRemotePlayers).
+            bool moving = wx != 0.0f || wz != 0.0f;
             float steer[2];
-            bool steering = camera && Steer(n, slot, user, steer);
+            bool steering = camera && Steer(n, slot, user, moving, steer);
             if (steering)
             {
-                bool idle = !wx && !wz;
-                wx = idle ? steer[0] : wx + steer[0] * 0.5f, wz = idle ? steer[1] : wz + steer[1] * 0.5f;
+                wx = moving ? wx + steer[0] : steer[0];
+                wz = moving ? wz + steer[1] : steer[1];
                 if (float length = std::sqrt(wx * wx + wz * wz); length > 32767.0f)
                     wx *= 32767.0f / length, wz *= 32767.0f / length;
             }
@@ -2371,8 +2480,15 @@ namespace mp
         memset(n.lookDone, 0, sizeof(n.lookDone));
         memset(n.interests, 0, sizeof(n.interests));
         memset(n.titanInterests, 0, sizeof(n.titanInterests));
-        memset(n.remoteRiding, 0, sizeof(n.remoteRiding));
-        memset(n.remoteNotRidingSince, 0, sizeof(n.remoteNotRidingSince));
+        {
+            std::lock_guard<std::mutex> lock(n.padMutex);
+            memset(n.remoteVel, 0, sizeof(n.remoteVel));
+            memset(n.remoteIdleSteer, 0, sizeof(n.remoteIdleSteer));
+            memset(n.remoteRiding, 0, sizeof(n.remoteRiding));
+            memset(n.remoteNotRidingSince, 0, sizeof(n.remoteNotRidingSince));
+        }
+        memset(n.lastSentForward, 0, sizeof(n.lastSentForward));
+        memset(n.lastSentPos, 0, sizeof(n.lastSentPos));
         memset(n.lastSnap, 0, sizeof(n.lastSnap));
         memset(n.snapRepeats, 0, sizeof(n.snapRepeats));
         Log("[mp] net: level up as %s, player %u of %u", n.role == Role::Host ? "host" : "client", n.slot + 1, n.players);

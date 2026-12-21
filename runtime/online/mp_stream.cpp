@@ -49,6 +49,7 @@ extern "C" PPC_FUNC(__imp__sub_82250200);  // CStreamManager: resident set for r
 extern "C" PPC_FUNC(__imp__sub_8224ED20);  // CStreamManager::AddRoom(name)
 extern "C" PPC_FUNC(__imp__sub_82250510);  // CStreamManager::Update
 extern "C" PPC_FUNC(__imp__sub_8224E760);  // CStreamManager: room change check (0 = keep the current room)
+extern "C" PPC_FUNC(__imp__sub_82257BE8);  // CStreamRoom: camera within 50 units (room actor update gate)
 PPC_EXTERN_FUNC(sub_8224EA30);             // sorted intersection (out, a, b)
 PPC_EXTERN_FUNC(sub_8224E968);             // sorted difference (out, a, b)
 PPC_EXTERN_FUNC(sub_8224E520);             // room whose hull holds a position (sm, pos, hint)
@@ -58,6 +59,7 @@ namespace
     uint32_t g_streamManager = 0;  // seen by the Update / resident set hooks
 
     std::map<uint32_t, std::string> g_roomNames;  // room -> its streamgraph name (AddRoom hook)
+    std::vector<uint32_t> g_playerRooms;          // rooms holding any player (refreshed each frame)
     uint64_t g_lastTrace = 0;
 
     std::string RoomName(uint32_t room)
@@ -228,6 +230,22 @@ PPC_FUNC(sub_8224E760)
     ctx.r3.u64 = first;
 }
 
+// Room update distance gate (50 units from the local camera): in multiplayer, keep any room holding
+// a player active so a remote player who walks into a distant room never freezes on this machine.
+PPC_FUNC(sub_82257BE8)
+{
+    if (mp::Enabled())
+    {
+        uint32_t room = ctx.r3.u32;
+        if (room && std::find(g_playerRooms.begin(), g_playerRooms.end(), room) != g_playerRooms.end())
+        {
+            ctx.r3.u64 = 1;
+            return;
+        }
+    }
+    __imp__sub_82257BE8(ctx, base);
+}
+
 // Update: the once-a-second trace, and the prototype's per-frame tick (the stream manager runs
 // every frame of a level, on the game thread).
 PPC_FUNC(sub_82250510)
@@ -237,6 +255,15 @@ PPC_FUNC(sub_82250510)
     __imp__sub_82250510(ctx, base);
     if (!mp::Enabled())
         return;
+    g_playerRooms.clear();
+    for (uint32_t actor : mp::PlayerActors())
+    {
+        if (uint32_t room = LoadBE32(actor + 40))
+            g_playerRooms.push_back(room);
+        if (uint32_t xform = LoadBE32(actor + 44))
+            if (uint32_t hull = mp::RoomAt(ctx, base, xform + 48))
+                g_playerRooms.push_back(hull);
+    }
     mp::Tick(ctx, base);
     if (!mp::Trace())
         return;

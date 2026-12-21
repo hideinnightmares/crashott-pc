@@ -558,7 +558,16 @@ namespace plat
         state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
         state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
         state.StateMask = 0;  // controlled and off: never throttled
-        return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state)) != 0;
+        if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state)) != 0)
+            return true;
+        // PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION requires Windows 11 21H2+; on Windows 10
+        // the combined mask fails with ERROR_INVALID_PARAMETER, so retry with EXECUTION_SPEED alone.
+        if (GetLastError() == ERROR_INVALID_PARAMETER)
+        {
+            state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state)) != 0;
+        }
+        return false;
     }
 
     // ---- Dialogs ----------------------------------------------------------------------------
