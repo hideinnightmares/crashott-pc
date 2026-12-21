@@ -34,6 +34,7 @@
 
 #include "mp.h"
 #include "mp_colors.h"
+#include "mp_eos.h"
 #include "mp_lobby.h"
 #include "mp_nat.h"
 #include "mp_relay.h"
@@ -123,7 +124,7 @@ namespace
     constexpr uint32_t CRASH_TABLE = 0x8249D778;    // Crash* [2], by player index
     constexpr size_t RECORD = 64;
     constexpr size_t HEADER = 16;           // magic, sequence, record count, host frame
-    constexpr size_t MAX_PACKET = 1200;     // under the usual internet MTU
+    constexpr size_t MAX_PACKET = 1152;     // under both usual internet MTU and EOS_P2P_MAX_PACKET_SIZE (1170)
     constexpr uint32_t CACTOR_VTABLE = 0x820007A4;
     // CDamageableBehaviour: its actor at +28, -> hitpoints at +64 (dev/dev_cheats.cpp)
     // DAMAGEABLE_STRENGTH: the strength a hit needs to deal damage, set by a breakable's stage (BreakableBase,
@@ -357,7 +358,8 @@ namespace
             fd_set set;
             FD_ZERO(&set);
             FD_SET(n->sock, &set);
-            timeval wait{ 0, 50000 };
+            bool eosActive = mp::eos::GetState() != mp::eos::State::Off;
+            timeval wait{ 0, eosActive ? 5000 : 50000 };
             if (select(int(n->sock) + 1, &set, nullptr, nullptr, &wait) > 0)
             {
                 for (;;)
@@ -404,6 +406,33 @@ namespace
                 }
             }
             mp::relay::IoTick();
+            mp::eos::IoTick();
+            {
+                uint32_t eosIp = 0;
+                int eosPort = 0;
+                std::vector<uint8_t> eosPayload;
+                while (mp::eos::PopPacket(eosIp, eosPort, eosPayload))
+                {
+                    if (eosPayload.empty())
+                        continue;
+                    uint64_t sender = uint64_t(htonl(eosIp)) << 16 | htons(uint16_t(eosPort));
+                    if (++counts[sender] > 600 || counts.size() > 4096)
+                        continue;
+                    if (eosPayload.size() >= 4 && Get32(eosPayload.data()) == mp::lobby::MAGIC)
+                    {
+                        mp::lobby::OnPacket(eosIp, eosPort, eosPayload.data(), eosPayload.size());
+                        continue;
+                    }
+                    sockaddr_in from{};
+                    from.sin_family = AF_INET;
+                    from.sin_addr.s_addr = htonl(eosIp);
+                    from.sin_port = htons(uint16_t(eosPort));
+                    std::lock_guard<std::mutex> lock(n->queueMutex);
+                    if (n->queue.size() >= 4096)
+                        n->queue.pop_front();
+                    n->queue.push_back({ from, std::move(eosPayload) });
+                }
+            }
             mp::lobby::IoTick();
         }
     }
@@ -2579,6 +2608,11 @@ namespace mp::net
 
     void SendTo(uint32_t ip, int port, const void* data, size_t size)
     {
+        if (mp::eos::IsVirtual(ip))
+        {
+            mp::eos::SendToVirtual(ip, data, size);
+            return;
+        }
         if (mp::relay::IsVirtual(ip))
         {
             mp::relay::SendToVirtual(ip, data, size);

@@ -7,6 +7,7 @@
 #include "mp_menu.h"
 #include "mp.h"
 #include "mp_colors.h"
+#include "mp_eos.h"
 #include "mp_lobby.h"
 #include "mp_relay.h"
 #include "../diagnostics.h"
@@ -367,7 +368,11 @@ namespace mp::menu
         std::string RelayRowText()
         {
             std::string cfg = relay::ServerConfig();
-            return std::string("RELAY:  ") + (cfg.empty() ? T("OFF (LAN / IP)", "OFF (LAN / IP)") : Upper(cfg));
+            if (!cfg.empty())
+                return std::string("RELAY:  ") + Upper(cfg);
+            if (eos::Available())
+                return std::string("RELAY:  ") + T("AUTO (EPIC P2P)", "AUTO (EPIC P2P)");
+            return std::string("RELAY:  ") + T("OFF (LAN / IP)", "OFF (LAN / IP)");
         }
 
         std::vector<std::string> Rows()
@@ -413,7 +418,7 @@ namespace mp::menu
                 return;
             }
             size_t codeLen = g_field.size() > SHORT_CODE_LENGTH ? CODE_LENGTH
-                             : (relay::Configured() && g_field.size() <= ROOM_CODE_LENGTH) ? ROOM_CODE_LENGTH
+                             : ((relay::Configured() || eos::Available()) && g_field.size() <= ROOM_CODE_LENGTH) ? ROOM_CODE_LENGTH
                              : SHORT_CODE_LENGTH;
             size_t length = code ? codeLen : std::max(g_field.size() + 1, size_t(6));
             length = std::min(length, code ? CODE_LENGTH : PASSWORD_LENGTH);

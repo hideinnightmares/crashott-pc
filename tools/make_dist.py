@@ -262,6 +262,9 @@ def main():
         if not launcher.is_file():
             print(f"aviso: {launcher} não existe (cmake --build build --target CrashLauncher)")
     changed = [f.name for f in files if copy_if_newer(f, game_exe if f == exe else out / f.name)]
+    eos_cfg = ROOT / "config" / "eos.toml"
+    if eos_cfg.is_file() and copy_if_newer(eos_cfg, out / "eos.toml"):
+        changed.append("eos.toml")
     print(f"exe e DLLs: {', '.join(changed) if changed else 'já atualizados'}")
     if (support / "languages").resolve() != (ROOT / "languages").resolve():
         print(f"languages\\: {mirror(ROOT / 'languages', support / 'languages')} arquivo(s) atualizados")

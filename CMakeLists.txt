@@ -355,6 +355,32 @@ elseif (WIN32)
     message(STATUS "thirdparty/fsr not found: FSR disabled")
 endif()
 
+# Epic Online Services (EOS) C SDK (runtime/online/mp_eos.cpp), optional and loaded dynamically at run time
+# (no import library needed; works cleanly with llvm-mingw). Unpack Epic's EOS C SDK into thirdparty/eos/
+# (Include/ + Bin/) via `python tools/setup_eos.py`. Without it, the runtime compiles with EOS disabled
+# and uses custom UDP relay / UPnP / LAN seamlessly.
+set(CRASH_EOS_DIR ${CMAKE_SOURCE_DIR}/thirdparty/eos)
+if (EXISTS ${CRASH_EOS_DIR}/Include/eos_sdk.h)
+    target_include_directories(CrashRecomp PRIVATE ${CRASH_EOS_DIR}/Include)
+    target_compile_definitions(CrashRecomp PRIVATE CRASH_HAVE_EOS=1)
+    if (WIN32 AND EXISTS ${CRASH_EOS_DIR}/Bin/EOSSDK-Win64-Shipping.dll)
+        add_custom_command(TARGET CrashRecomp POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CRASH_EOS_DIR}/Bin/EOSSDK-Win64-Shipping.dll $<TARGET_FILE_DIR:CrashRecomp>)
+    elseif (NOT WIN32 AND NOT ANDROID AND EXISTS ${CRASH_EOS_DIR}/Bin/libEOSSDK-Linux-Shipping.so)
+        add_custom_command(TARGET CrashRecomp POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CRASH_EOS_DIR}/Bin/libEOSSDK-Linux-Shipping.so $<TARGET_FILE_DIR:CrashRecomp>)
+    endif()
+    if (EXISTS ${CMAKE_SOURCE_DIR}/config/eos_local.h)
+        target_include_directories(CrashRecomp PRIVATE ${CMAKE_SOURCE_DIR}/config)
+        target_compile_definitions(CrashRecomp PRIVATE CRASH_HAVE_EOS_LOCAL_CONFIG=1)
+        message(STATUS "EOS C SDK + config/eos_local.h found: built-in Epic P2P relay enabled")
+    else()
+        message(STATUS "EOS C SDK found: Epic P2P relay enabled (credentials from eos.toml or CRASH_EOS_*)")
+    endif()
+else()
+    message(STATUS "thirdparty/eos not found: Epic P2P relay disabled (custom relay / UPnP / LAN still available)")
+endif()
+
 # Vulkan renderer (runtime/gpu/rhi_vulkan.cpp, the only one): the Khronos headers
 # (thirdparty/vulkan, in git) with vulkan-1.dll loaded at run time (no import library), and DXC to
 # compile HLSL to SPIR-V (thirdparty/dxc: dxcapi.h in git; dxcompiler.dll with SPIR-V support,

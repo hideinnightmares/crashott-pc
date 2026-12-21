@@ -2276,3 +2276,20 @@ dev_invincible = true
 env = { CRASH_MP = "1", CRASH_MP_ROLE = "client", CRASH_MP_SLOT = "1", CRASH_MP_PLAYERS = "2", CRASH_MP_SUPPRESS = "none", CRASH_MP_STREAM = "union", CRASH_MP_TRACE = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "960,0,960,540" }
 input = [["@gameplay_ready"], [2, "SHOT"], [4, "LS", 1, 0, 2.0], [7, "X"], [7.5, "X"], [8, "SHOT"], [12, "SHOT"]]
 expect = { exit = ["timeout"], events = ["gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['SkipToLevel, StartLevel 19 L5_E3', '\[mp\] net: level up as client'] }
+
+[profiles.mp_eos_host]
+description = "Live Epic Online Services (EOS) P2P host test: zero-config MULTIPLAYER > HOST GAME > LOAD GAME, anonymous DeviceID login, creates live 6-letter Epic Lobby"
+test = false
+timeout = 45
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+skip_intros = true
+env = { CRASH_MP_NAME = "HOST", CRASH_MP_NAT = "0", CRASH_SCREENSHOT_OVERLAY = "1" }
+input = [
+    ["@main_menu"], [2, "DOWN"], [2.5, "DOWN"], [3.2, "A"], [4.0, "SHOT"], [4.8, "A"], [5.8, "DOWN"], [6.3, "A"],
+    ["@save_slots"], [1.2, "A"],
+    ["@load_complete"], [1.0, "A"],
+    ["@hub"], [3, "SHOT"], [10, "SHOT"],
+]
+expect = { exit = ["timeout"], events = ["main_menu", "hub"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['\[eos\] platform initialized', '\[eos\] (Connect login OK|created & logged in)', '\[eos\] room [0-9A-Z]{3}-[0-9A-Z]{3} ready'] }

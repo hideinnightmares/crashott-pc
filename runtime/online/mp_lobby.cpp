@@ -3,6 +3,7 @@
 #include "mp_lobby.h"
 #include "mp.h"
 #include "mp_colors.h"
+#include "mp_eos.h"
 #include "mp_nat.h"
 #include "mp_relay.h"
 #include "../diagnostics.h"
@@ -366,6 +367,7 @@ namespace mp::lobby
             {
                 // A client alone again: the game as it was (the level goes on without the mirror).
                 relay::Close();
+                eos::Close();
                 mp::SetSession(false, 1);
                 net::SetRole(net::Role::None, 0, 1, 0, 0);
             }
@@ -736,23 +738,44 @@ namespace mp::lobby
             {
                 if (!s.roomCode.empty())
                 {
-                    relay::State rs = relay::GetState();
-                    if (rs == relay::State::Failed)
+                    if (eos::IsVirtual(s.hostIp))
                     {
-                        relay::Error err = relay::LastError();
-                        Fail(s, err == relay::Error::RoomNotFound ? Reason::RoomNotFound
-                                : err == relay::Error::RoomFull   ? Reason::Full
-                                                                  : Reason::NoAnswer);
-                        return;
+                        eos::State es = eos::GetState();
+                        if (es == eos::State::Failed)
+                        {
+                            eos::Error err = eos::LastError();
+                            Fail(s, err == eos::Error::RoomNotFound ? Reason::RoomNotFound
+                                    : err == eos::Error::RoomFull   ? Reason::Full
+                                                                    : Reason::NoAnswer);
+                            return;
+                        }
+                        if (es != eos::State::Connected)
+                        {
+                            if (now - s.joinedAt > 18000)
+                                Fail(s, Reason::NoAnswer);
+                            return;
+                        }
                     }
-                    if (rs != relay::State::Connected)
+                    else
                     {
-                        if (now - s.joinedAt > 10000)
-                            Fail(s, Reason::NoAnswer);
-                        return;
+                        relay::State rs = relay::GetState();
+                        if (rs == relay::State::Failed)
+                        {
+                            relay::Error err = relay::LastError();
+                            Fail(s, err == relay::Error::RoomNotFound ? Reason::RoomNotFound
+                                    : err == relay::Error::RoomFull   ? Reason::Full
+                                                                      : Reason::NoAnswer);
+                            return;
+                        }
+                        if (rs != relay::State::Connected)
+                        {
+                            if (now - s.joinedAt > 10000)
+                                Fail(s, Reason::NoAnswer);
+                            return;
+                        }
                     }
                 }
-                if (now - s.joinedAt > (s.roomCode.empty() ? JOIN_TIMEOUT_MS : 10000))
+                if (now - s.joinedAt > (s.roomCode.empty() ? JOIN_TIMEOUT_MS : (eos::IsVirtual(s.hostIp) ? 20000 : 10000)))
                 {
                     Fail(s, Reason::NoAnswer);
                     return;
@@ -876,11 +899,19 @@ namespace mp::lobby
                 g_s.password += char(std::toupper(uint8_t(*c)));
         ApplyHost(g_s);
         nat::Open(net::LocalPort(), g_s.localIp);  // the internet code, once the router and STUN answer
+        const char* transportTag = "";
         if (relay::Configured())
+        {
             relay::OpenHost(g_s.localIp, net::LocalPort());
+            transportTag = " (+ relay)";
+        }
+        else if (eos::Available())
+        {
+            eos::OpenHost(LocalName());
+            transportTag = " (+ Epic P2P)";
+        }
         Log("[lobby] hosting on %s, code %s%s", FormatAddress(g_s.localIp, net::LocalPort()).c_str(),
-            EncodeCode(g_s.localIp, net::LocalPort()).c_str(),
-            relay::Configured() ? " (+ relay)" : "");
+            EncodeCode(g_s.localIp, net::LocalPort()).c_str(), transportTag);
         return true;
     }
 
@@ -915,9 +946,12 @@ namespace mp::lobby
         std::string roomCode;
         if (relay::NormalizeRoomCode(codeOrAddress, roomCode))
         {
-            if (!relay::Configured())
+            bool useCustomRelay = relay::Configured();
+            bool useEos = !useCustomRelay && eos::Available();
+            if (!useCustomRelay && !useEos)
             {
-                Log("[lobby] room code '%s' requires a relay server (CRASH_MP_RELAY or [multiplayer] relay)", codeOrAddress.c_str());
+                Log("[lobby] room code '%s' requires Epic P2P (EOSSDK + eos.toml) or a relay server (CRASH_MP_RELAY / [multiplayer] relay)",
+                    codeOrAddress.c_str());
                 std::lock_guard<std::mutex> lock(g_mutex);
                 Fail(g_s, Reason::NoRelay);
                 return false;
@@ -933,19 +967,34 @@ namespace mp::lobby
                 Fail(g_s, Reason::PortTaken);
                 return false;
             }
-            if (!relay::OpenClient(roomCode, LocalIp(), net::LocalPort()))
+            if (useCustomRelay)
             {
-                Fail(g_s, Reason::NoRelay);
-                return false;
+                eos::Close();
+                if (!relay::OpenClient(roomCode, LocalIp(), net::LocalPort()))
+                {
+                    Fail(g_s, Reason::NoRelay);
+                    return false;
+                }
+                g_s.hostIp = relay::HostVirtualIp();
+                g_s.hostPort = relay::VIRTUAL_PORT;
+            }
+            else
+            {
+                relay::Close();
+                if (!eos::OpenClient(roomCode, LocalName()))
+                {
+                    Fail(g_s, Reason::NoRelay);
+                    return false;
+                }
+                g_s.hostIp = eos::HostVirtualIp();
+                g_s.hostPort = eos::VIRTUAL_PORT;
             }
             g_s.state = State::Joining;
             g_s.token = Random32();
-            g_s.hostIp = relay::HostVirtualIp();
-            g_s.hostPort = relay::VIRTUAL_PORT;
             g_s.roomCode = roomCode;
             g_s.joinPassword = password;
             g_s.joinedAt = NowMs();
-            Log("[lobby] joining room %s via relay", relay::FormatRoomCode(roomCode).c_str());
+            Log("[lobby] joining room %s via %s", relay::FormatRoomCode(roomCode).c_str(), useCustomRelay ? "relay" : "Epic P2P");
             return true;
         }
         uint32_t ip;
@@ -969,6 +1018,7 @@ namespace mp::lobby
             return false;
         }
         relay::Close();
+        eos::Close();
         g_s.state = State::Joining;
         g_s.token = Random32();
         g_s.hostIp = ip, g_s.hostPort = port;
@@ -992,6 +1042,7 @@ namespace mp::lobby
             if (g_s.state == State::Hosting)
                 nat::Close();
             relay::Close();
+            eos::Close();
             if (g_s.state == State::Hosting)
                 for (uint32_t slot = 1; slot < MAX_PLAYERS; ++slot)
                     if (g_s.members[slot].used)
@@ -1055,6 +1106,8 @@ namespace mp::lobby
         {
             if (std::string rc = relay::RoomCode(); !rc.empty())
                 return rc;
+            if (std::string rc = eos::RoomCode(); !rc.empty())
+                return rc;
             uint32_t ip;
             int port;
             if (nat::PublicAddress(ip, port))
@@ -1096,6 +1149,12 @@ namespace mp::lobby
             default: break;
             }
         }
+        else if (eos::GetState() != eos::State::Off)
+        {
+            const char* txt = eos::StatusText(pt);
+            if (txt && *txt && (eos::GetState() != eos::State::Failed || nat::GetState() != nat::State::Open))
+                return txt;
+        }
         switch (nat::GetState())
         {
         case nat::State::Working: return pt ? "Internet: verificando..." : "Internet: checking...";
@@ -1112,6 +1171,8 @@ namespace mp::lobby
         if (g_s.state == State::Hosting)
         {
             if (std::string rc = relay::RoomCode(); !rc.empty())
+                return "room " + rc;
+            if (std::string rc = eos::RoomCode(); !rc.empty())
                 return "room " + rc;
             return FormatAddress(g_s.localIp, net::LocalPort());
         }

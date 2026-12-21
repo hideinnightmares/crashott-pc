@@ -84,3 +84,8 @@ image.bin
 
 # Direct online relay server build artifacts
 /server/target/
+
+# Epic Online Services (EOS) C SDK binaries/headers & local client credentials (never commit)
+/thirdparty/eos/
+/config/eos_local.h
+/config/eos.toml
