@@ -8,6 +8,7 @@
 #include "mp.h"
 #include "mp_colors.h"
 #include "mp_lobby.h"
+#include "mp_relay.h"
 #include "../diagnostics.h"
 #include "../dev/dev_tools.h"
 #include "../gpu/overlay.h"
@@ -119,7 +120,7 @@ namespace mp::menu
         constexpr Color FRAME{ 236, 222, 190, 200 };
         constexpr Color DIM_TOP{ 14, 8, 0, 200 }, DIM_BOTTOM{ 8, 4, 0, 220 };
 
-        enum class Screen { Root, HostMode, FindMode, Servers, Code, Password, Waiting, Message, Lobby, HostPassword, LevelMenu, Name };
+        enum class Screen { Root, HostMode, FindMode, Servers, Code, Password, Waiting, Message, Lobby, HostPassword, LevelMenu, Name, Relay };
         enum LevelMenuRow { ROW_RESUME, ROW_SETTINGS, ROW_QUIT, LEVEL_MENU_ROWS };  // a client's menu in a level
 
         // Between the threads.
@@ -167,6 +168,7 @@ namespace mp::menu
         // Render thread.
         Screen g_screen = Screen::Root;
         int g_row = 0;
+        int g_lobbyLastPlayers = 0;  // keeps lobby action row anchored when players join/leave
         bool g_portuguese = false;
         std::string g_field;      // the code, password or name being typed
         size_t g_cursor = 0;
@@ -176,7 +178,8 @@ namespace mp::menu
         Screen g_afterMessage = Screen::Root;
         uint16_t g_previousButtons = 0, g_heldButton = 0;
         uint64_t g_heldSince = 0, g_lastRepeat = 0;
-        uint64_t g_openedAt = 0, g_closedAt = 0, g_lastDraw = 0;
+        uint64_t g_openedAt = 0, g_closedAt = 0, g_lastDraw = 0, g_copiedUntil = 0;
+        bool g_copyKeyWasDown = false;
         bool g_closing = false, g_lobbyModal = false, g_levelModal = false;
         bool g_dirty = true;
         art::Canvas g_canvas;
@@ -186,7 +189,7 @@ namespace mp::menu
         const Palette* g_palette = &CLOTH;
 
         // The mouse / touch: what each part of the screen does, as last drawn (virtual units).
-        enum class Hit : uint8_t { Row, RowLeft, RowRight, Back, Accept, Key, Erase, Confirm, Panel, Anywhere, Look, Up, Down, GameLeft, GameRight };
+        enum class Hit : uint8_t { Row, RowLeft, RowRight, Back, Accept, Key, Erase, Confirm, Panel, Anywhere, Look, Up, Down, GameLeft, GameRight, CopyCode };
         struct HitZone
         {
             float x0, y0, x1, y1;
@@ -200,7 +203,8 @@ namespace mp::menu
 
         constexpr const char* CODE_LETTERS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
         constexpr const char* PASSWORD_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        constexpr size_t SHORT_CODE_LENGTH = 7, CODE_LENGTH = 10, PASSWORD_LENGTH = 12, NAME_LENGTH = 12;  // codes, names: mp_lobby.h
+        constexpr const char* RELAY_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:-";
+        constexpr size_t ROOM_CODE_LENGTH = 6, SHORT_CODE_LENGTH = 7, CODE_LENGTH = 10, PASSWORD_LENGTH = 12, NAME_LENGTH = 12, RELAY_LENGTH = 48;  // codes, names: mp_lobby.h / mp_relay.h
 
         const char* T(const char* en, const char* pt) { return g_portuguese ? pt : en; }
 
@@ -327,8 +331,8 @@ namespace mp::menu
             return text;
         }
 
-        // MULTIPLAYER's rows: the player's name (A: the name screen), HOST GAME, FIND GAME, the colour.
-        enum RootRow { ROOT_NAME, ROOT_HOST, ROOT_FIND, ROOT_COLOUR };
+        // MULTIPLAYER's rows: the player's name (A: the name screen), HOST GAME, FIND GAME, the colour, relay server.
+        enum RootRow { ROOT_NAME, ROOT_HOST, ROOT_FIND, ROOT_COLOUR, ROOT_RELAY };
 
         // ---- the player's colour (mp_colors.h) ----------------------------------------------------
 
@@ -360,13 +364,19 @@ namespace mp::menu
             return change != 0;
         }
 
+        std::string RelayRowText()
+        {
+            std::string cfg = relay::ServerConfig();
+            return std::string("RELAY:  ") + (cfg.empty() ? T("OFF (LAN / IP)", "OFF (LAN / IP)") : Upper(cfg));
+        }
+
         std::vector<std::string> Rows()
         {
             switch (g_screen)
             {
             case Screen::Root:
                 return { std::string(T("NAME", "NOME")) + ":  " + lobby::LocalName(), T("HOST GAME", "CRIAR PARTIDA"),
-                         T("FIND GAME", "ENCONTRAR PARTIDA"), ColourRowText() };
+                         T("FIND GAME", "ENCONTRAR PARTIDA"), ColourRowText(), RelayRowText() };
             case Screen::HostMode: return { T("NEW GAME", "NOVO JOGO"), T("LOAD GAME", "CARREGAR JOGO") };
             case Screen::FindMode: return { T("SERVER LIST", "LISTA DE PARTIDAS"), T("ENTER CODE", "DIGITAR CÓDIGO") };
             default: return {};
@@ -384,23 +394,35 @@ namespace mp::menu
             case Screen::Password:
             case Screen::HostPassword: return T("PASSWORD", "SENHA");
             case Screen::Name: return T("YOUR NAME", "SEU NOME");
+            case Screen::Relay: return T("RELAY SERVER", "SERVIDOR RELAY");
             case Screen::Waiting:
             case Screen::Lobby: return "LOBBY";
             default: return "MULTIPLAYER";
             }
         }
 
-        // The field being typed: the code as XXXX-XXX (XXXXX-XXXXX once it has more than 7 letters), the
-        // password or the name as is; '_' where letters are missing, the one under the cursor in the selected colour.
+        // The field being typed: the code as XXX-XXX (6-letter relay room), XXXX-XXX (7-letter direct IP), or
+        // XXXXX-XXXXX (10-letter IP + port); relay as a fitted text line; password or name as tiles; '_' where
+        // letters are missing, the one under the cursor in the selected colour.
         void DrawField(const View& v, const Palette& pal, float y, bool code)
         {
-            size_t length = code ? (g_field.size() > SHORT_CODE_LENGTH ? CODE_LENGTH : SHORT_CODE_LENGTH) : std::max(g_field.size() + 1, size_t(6));
+            if (g_screen == Screen::Relay)
+            {
+                std::string shown = g_field.empty() ? std::string("_") : (g_field + "_");
+                Draw(v, FontId::Large, shown, VIRTUAL_W * 0.5f, y, 42.0f, g_field.empty() ? pal.info : pal.selected, 0.5f, 960.0f);
+                return;
+            }
+            size_t codeLen = g_field.size() > SHORT_CODE_LENGTH ? CODE_LENGTH
+                             : (relay::Configured() && g_field.size() <= ROOM_CODE_LENGTH) ? ROOM_CODE_LENGTH
+                             : SHORT_CODE_LENGTH;
+            size_t length = code ? codeLen : std::max(g_field.size() + 1, size_t(6));
             length = std::min(length, code ? CODE_LENGTH : PASSWORD_LENGTH);
             float cell = 46.0f, pitch = 36.0f, dash = code ? 26.0f : 0.0f;
             float total = length * pitch + dash, x = VIRTUAL_W * 0.5f - total * 0.5f;
+            size_t dashAt = length == ROOM_CODE_LENGTH ? 3u : length == SHORT_CODE_LENGTH ? 4u : 5u;
             for (size_t i = 0; i < length; i++)
             {
-                if (code && i == (length == SHORT_CODE_LENGTH ? 4u : 5u))
+                if (code && i == dashAt)
                 {
                     Draw(v, FontId::Large, "-", x + dash * 0.5f, y, cell, pal.info, 0.5f);
                     x += dash;
@@ -413,10 +435,16 @@ namespace mp::menu
         constexpr float FIELD_CELL = 46.0f;
 
         // The field's letters and length (the screen typing it).
-        const char* FieldLetters() { return g_screen == Screen::Code ? CODE_LETTERS : PASSWORD_LETTERS; }
+        const char* FieldLetters()
+        {
+            return g_screen == Screen::Code ? CODE_LETTERS : g_screen == Screen::Relay ? RELAY_LETTERS : PASSWORD_LETTERS;
+        }
         size_t FieldMaximum()
         {
-            return g_screen == Screen::Code ? CODE_LENGTH : g_screen == Screen::Name ? NAME_LENGTH : PASSWORD_LENGTH;
+            return g_screen == Screen::Code ? CODE_LENGTH
+                 : g_screen == Screen::Name ? NAME_LENGTH
+                 : g_screen == Screen::Relay ? RELAY_LENGTH
+                 : PASSWORD_LENGTH;
         }
 
         // A character as the field takes it: upper case, and in a code O / I / L as 0 / 1 (0 if it takes none).
@@ -646,6 +674,8 @@ namespace mp::menu
                                                                 "O seu nome nas partidas online: A para mudar.")
                                          : g_row == ROOT_COLOUR ? T("Your Crash's color: left / right to change it.",
                                                                     "A cor do seu Crash: esquerda / direita para mudar.")
+                                         : g_row == ROOT_RELAY ? T("Relay server (host:port) for direct 6-letter internet rooms without port forwarding: A to edit.",
+                                                                   "Servidor relay (host:porta) para salas diretas de 6 letras sem abrir portas: A para editar.")
                                                             : T("Up to 8 players (5-8 experimental): one hosts, the others find the game in the list (same network) or by its code.",
                                                                 "Até 8 jogadores (5-8 experimental): um cria a partida, os outros a encontram na lista (mesma rede) ou pelo código.")
                                    : g_screen == Screen::HostMode
@@ -687,13 +717,17 @@ namespace mp::menu
                 break;
             }
             case Screen::Code:
-                DrawTyping(v, pal, T("The host's code (in its HUB panel)", "O código do host (no painel do HUB dele)"), true);
+                DrawTyping(v, pal, T("The host's code (in its HUB panel, Ctrl+V to paste)", "O código do host (no painel do HUB dele, Ctrl+V para colar)"), true);
                 break;
             case Screen::Password:
                 DrawTyping(v, pal, T("This game has a password", "Esta partida tem senha"), false);
                 break;
             case Screen::Name:
                 DrawTyping(v, pal, T("Your name in the games online (A-Z, 0-9, up to 12)", "O seu nome nas partidas online (A-Z, 0-9, até 12)"), false);
+                break;
+            case Screen::Relay:
+                DrawTyping(v, pal, T("Relay host:port (type or Ctrl+V to paste; empty = LAN / direct IP only)",
+                                     "Relay host:porta (digite ou Ctrl+V para colar; vazio = só LAN / IP direto)"), false);
                 break;
             case Screen::Waiting:
             {
@@ -782,10 +816,13 @@ namespace mp::menu
             std::vector<lobby::Player> list = lobby::Players();
             int players = int(list.size());
             std::string code = lobby::InviteCode(), local = lobby::LocalCode();
+            bool copied = plat::TickCountMs() < g_copiedUntil;
             std::string codeLine = std::string(T("Code ", "Código ")) + code +
+                                   (copied ? std::string(T("  (COPIED!)", "  (COPIADO!)")) : std::string()) +
                                    (code != local ? std::string(T("   LAN ", "   rede local ")) + local : "   " + lobby::Address());
             Draw(v, FontId::Large, "MULTIPLAYER", VIRTUAL_W * 0.5f, TITLE_Y, TITLE_CELL, pal.title, 0.5f, 980.0f);
-            Draw(v, FontId::Small, codeLine, VIRTUAL_W * 0.5f, SUB_Y, SUB_CELL, pal.info, 0.5f, 980.0f);
+            float codeRight = Draw(v, FontId::Small, codeLine, VIRTUAL_W * 0.5f, SUB_Y, SUB_CELL, copied ? pal.selected : pal.info, 0.5f, 980.0f);
+            AddZone(VIRTUAL_W - codeRight - 16.0f, SUB_Y - 6.0f, codeRight + 16.0f, SUB_Y + SUB_CELL + 6.0f, Hit::CopyCode);
             Draw(v, FontId::Small, lobby::InternetText(g_portuguese), VIRTUAL_W * 0.5f, SUB_Y + SUB_CELL + 6.0f, NET, pal.help, 0.5f, 980.0f);
             // The players, then the rows (in the larger font, as the other screens' rows).
             float listPitch = std::clamp((BOTTOM - TOP) * 0.4f / std::max(players, 1), 28.0f, LIST_PITCH);
@@ -993,13 +1030,22 @@ namespace mp::menu
                 if (input::menu_mouse::Menu live; !input::menu_mouse::Live(live))
                     PressForGame(zone->hit == Hit::GameLeft ? XINPUT_GAMEPAD_DPAD_LEFT : XINPUT_GAMEPAD_DPAD_RIGHT);
                 return 0;
+            case Hit::CopyCode:
+                if (std::string code = lobby::InviteCode(); !code.empty() && input::pc::CopyClipboard(code))
+                {
+                    g_copiedUntil = plat::TickCountMs() + 2000;
+                    g_dirty = true;
+                    Log("[mp] menu: copied invite code %s", code.c_str());
+                }
+                return 0;
             }
             return 0;
         }
 
         bool Typing()
         {
-            return g_screen == Screen::Code || g_screen == Screen::Password || g_screen == Screen::HostPassword || g_screen == Screen::Name;
+            return g_screen == Screen::Code || g_screen == Screen::Password || g_screen == Screen::HostPassword ||
+                   g_screen == Screen::Name || g_screen == Screen::Relay;
         }
 
         bool g_textEntry = false;  // the keyboard types text (a field's screen)
@@ -1011,10 +1057,13 @@ namespace mp::menu
             g_dirty = true;
             if (Typing() != g_textEntry)
             {
+                bool wasTyping = g_textEntry;
                 g_textEntry = Typing();
                 input::pc::SetTextEntry(g_textEntry);
                 if (g_textEntry)
                     input::pc::TakeTypedText();
+                else if (wasTyping)
+                    g_previousButtons |= XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START;  // Enter confirmed: don't trigger A on the screen we return to
             }
         }
 
@@ -1062,8 +1111,11 @@ namespace mp::menu
             g_joinTarget = target;
             if (!lobby::Join(target, password))
             {
-                ShowMessage(g_screen == Screen::Code ? T("THAT IS NOT A VALID CODE", "ESSE CÓDIGO NÃO É VÁLIDO") : lobby::ReasonText(lobby::LastReason(), g_portuguese),
-                            g_screen);
+                lobby::Reason r = lobby::LastReason();
+                const char* msg = (g_screen == Screen::Code && r != lobby::Reason::NoRelay)
+                                      ? T("THAT IS NOT A VALID CODE", "ESSE CÓDIGO NÃO É VÁLIDO")
+                                      : lobby::ReasonText(r, g_portuguese);
+                ShowMessage(msg, g_screen);
                 return;
             }
             Go(Screen::Waiting);
@@ -1137,8 +1189,16 @@ namespace mp::menu
         {
             g_field.clear();
             for (char c : text)
-                if (c != '-' && (screen != Screen::Name || isalnum(uint8_t(c))))
+            {
+                if (screen == Screen::Relay)
+                {
+                    char u = char(toupper(uint8_t(c)));
+                    if (strchr(RELAY_LETTERS, u) && g_field.size() < RELAY_LENGTH)
+                        g_field += u;
+                }
+                else if (c != '-' && (screen != Screen::Name || isalnum(uint8_t(c))))
                     g_field += c;
+            }
             g_cursor = g_field.size();
             g_key = keyboard::KeyOf('A');
             Go(screen);
@@ -1156,6 +1216,18 @@ namespace mp::menu
             settings::Save();
             lobby::SetLocalName(name);
             Log("[mp] menu: player name %s (saved)", name.c_str());
+        }
+
+        void SaveRelay(const std::string& raw)
+        {
+            std::string lower;
+            for (char c : raw)
+                lower += char(tolower(uint8_t(c)));
+            settings::Values values = settings::Get();
+            values.mpRelay = lower;
+            settings::Set(values);
+            settings::Save();
+            Log("[mp] menu: relay server %s (saved)", lower.empty() ? "off" : lower.c_str());
         }
 
         // A screen opened from the main menu.
@@ -1180,8 +1252,22 @@ namespace mp::menu
                     BeginField(Screen::Name, lobby::LocalName());
                 else if (g_row == ROOT_COLOUR_ROW)
                     StepColour(pressed, true);
+                else if (accept && g_row == ROOT_RELAY)
+                    BeginField(Screen::Relay, settings::Get().mpRelay);
                 else if (accept)
                     Go(g_row == ROOT_HOST ? Screen::HostMode : Screen::FindMode);
+                break;
+            case Screen::Relay:
+                if (back)
+                {
+                    Go(Screen::Root, ROOT_RELAY);
+                    break;
+                }
+                if (EditField(pressed, RELAY_LETTERS, RELAY_LENGTH))
+                {
+                    SaveRelay(g_field);
+                    Go(Screen::Root, ROOT_RELAY);
+                }
                 break;
             case Screen::Name:
                 if (back)
@@ -1263,8 +1349,8 @@ namespace mp::menu
                 }
                 if (EditField(pressed, CODE_LETTERS, CODE_LENGTH))
                 {
-                    if (g_field.size() != SHORT_CODE_LENGTH && g_field.size() != CODE_LENGTH)
-                        ShowMessage(T("THE CODE HAS 7 LETTERS", "O CÓDIGO TEM 7 LETRAS"), Screen::Code);
+                    if (g_field.size() != ROOM_CODE_LENGTH && g_field.size() != SHORT_CODE_LENGTH && g_field.size() != CODE_LENGTH)
+                        ShowMessage(T("THE CODE HAS 6 OR 7 LETTERS", "O CÓDIGO TEM 6 OU 7 LETRAS"), Screen::Code);
                     else
                         Join(g_field, "");
                 }
@@ -1325,6 +1411,13 @@ namespace mp::menu
         void UpdateLobby(uint16_t pressed)
         {
             int players = LobbyPlayerRows(), rows = players + LOBBY_ROWS;
+            if (g_lobbyLastPlayers > 0 && players != g_lobbyLastPlayers)
+            {
+                if (g_row >= g_lobbyLastPlayers)
+                    g_row = std::clamp(g_row + (players - g_lobbyLastPlayers), 0, rows - 1);
+                g_dirty = true;
+            }
+            g_lobbyLastPlayers = players;
             if (g_screen == Screen::HostPassword)
             {
                 if (pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_BACK))
@@ -1563,7 +1656,8 @@ namespace mp::menu
                 bool again = g_reopenLobby.exchange(false);
                 g_palette = &DIMMED;
                 g_lobbyModal = true;
-                Go(Screen::Lobby, LobbyPlayerRows() + (again ? ROW_LOOK : ROW_STORY));
+                g_lobbyLastPlayers = LobbyPlayerRows();
+                Go(Screen::Lobby, g_lobbyLastPlayers + (again ? ROW_LOOK : ROW_STORY));
                 Open();
                 g_openedAt = now - OPEN_DELAY_MS;
                 Log("[mp] lobby opened at the HUB%s", again ? " (after SKIN AND COLOR)" : "");
@@ -1593,7 +1687,8 @@ namespace mp::menu
                 {
                     g_palette = &DIMMED;
                     g_lobbyModal = true;
-                    Go(Screen::Lobby);
+                    g_lobbyLastPlayers = LobbyPlayerRows();
+                    Go(Screen::Lobby, g_lobbyLastPlayers + ROW_STORY);
                     Open();
                     g_openedAt = now - OPEN_DELAY_MS;
                     Log("[mp] lobby opened at the HUB");
@@ -1631,7 +1726,21 @@ namespace mp::menu
             if (g_levelModal)
                 UpdateLevelMenu(pressed);
             else if (g_lobbyModal)
+            {
+                bool copyDown = (input::pc::KeyHeld(VK_CONTROL) || input::pc::KeyHeld(VK_LCONTROL) || input::pc::KeyHeld(VK_RCONTROL)) &&
+                                input::pc::KeyHeld('C');
+                if (copyDown && !g_copyKeyWasDown && g_screen == Screen::Lobby)
+                {
+                    if (std::string code = lobby::InviteCode(); !code.empty() && input::pc::CopyClipboard(code))
+                    {
+                        g_copiedUntil = now + 2000;
+                        g_dirty = true;
+                        Log("[mp] menu: copied invite code %s (Ctrl+C)", code.c_str());
+                    }
+                }
+                g_copyKeyWasDown = copyDown;
                 UpdateLobby(pressed);
+            }
             else
                 UpdateFull(pressed);
             if (now - g_lastDraw >= REDRAW_MS)

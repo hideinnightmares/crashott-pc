@@ -36,6 +36,7 @@
 #include "mp_colors.h"
 #include "mp_lobby.h"
 #include "mp_nat.h"
+#include "mp_relay.h"
 #include "../diagnostics.h"
 #include "../dev/dev_tools.h"
 #include "../kernel/xinput_types.h"
@@ -80,6 +81,11 @@ extern "C" PPC_FUNC(__imp__sub_82092668);  // CActorManager::vf10 (actors' updat
 extern "C" PPC_FUNC(__imp__sub_82099058);  // CAIManager::vf10
 extern "C" PPC_FUNC(__imp__sub_8220AC38);  // CObjectiveManager::vf10
 extern "C" PPC_FUNC(__imp__sub_822210E0);  // CCharacterObject::~CCharacterObject
+extern "C" PPC_FUNC(__imp__sub_8211FD78);  // CJackingBehaviour::AdjustStamina
+extern "C" PPC_FUNC(__imp__sub_82120C08);  // CJackingBehaviour::StartJacking(this, titanActor)
+extern "C" PPC_FUNC(__imp__sub_82120D40);  // CJackingBehaviour::EndJacking(this, jacker, jacked, sendMsg)
+extern "C" PPC_FUNC(__imp__sub_822161A8);  // IsMoveUnlocked(moveId): checks 0x824A8278[0..43]
+PPC_EXTERN_FUNC(sub_821212C8);             // CJackingBehaviour: dismount helper -> EndJacking(this, *+32, *+36, 1)
 PPC_EXTERN_FUNC(sub_82110448);             // CDamageableBehaviour::AdjustHitpoints(this, f1 = delta, r5 = damager)
 PPC_EXTERN_FUNC(sub_82093BE0);             // the damage result message (type 8; +16 kind, +28 actor, +32 param)
 PPC_EXTERN_FUNC(sub_82093C48);             // its destructor
@@ -104,6 +110,13 @@ namespace
     // Sent twice; each client lands it once (LandHit).
     constexpr uint32_t STAGE_MAGIC = 0x434D4231;  // "CMB1"
     constexpr size_t STAGE_PACKET = 24;
+    // Titan jacking & stun events ("CMJ1"): magic, slot, sequence, action (1=start, 2=end, 3=stun), titan name (u64).
+    // Sent twice over UDP; deduplicated per (slot, sequence). Host relays client jack events to all other clients.
+    constexpr uint32_t JACK_MAGIC = 0x434D4A31;   // "CMJ1"
+    constexpr size_t JACK_PACKET = 24;
+    enum JackAction : uint32_t { JACK_START = 1, JACK_END = 2, JACK_STUN = 3 };
+    constexpr uint32_t JACKING_VTABLE = 0x820123B4;
+    constexpr uint32_t BEHAVIOURS_CACHE_OWNER = 0x82482650, BEHAVIOURS_CACHE_COUNT = 0x8248264C, BEHAVIOURS_CACHE = 0x82482508;
     // magic, slot, sequence, the pad, camera forward (x, z), the player's position (x, y, z), in play
     constexpr size_t PAD_PACKET = 12 + 12 + 8 + 12 + 4;
     constexpr uint32_t GAME_DATABASE = 0x824A76A4;  // CGameDatabase: players at +16 / +20
@@ -231,11 +244,14 @@ namespace
         // correct their copy to it, CorrectRemotePlayers), and whether it was in play
         float remotePos[mp::MAX_PLAYERS][3]{};
         bool remoteInPlay[mp::MAX_PLAYERS]{};
+        bool remoteRiding[mp::MAX_PLAYERS]{};
+        uint64_t remoteNotRidingSince[mp::MAX_PLAYERS]{};
         uint64_t remotePosAt[mp::MAX_PLAYERS]{};
         // the game thread's view of player 1 for the input reads (LocalPad, Leash): where it is, in play,
         // and the way away from the others when it is past the leash (0, 0 within it)
         float myPos[3]{}, awayX = 0, awayZ = 0;
         bool myInPlay = false;
+        bool myRiding = false;
         // Game thread: until when the players are not where they play (a cutscene and the game's placing after it:
         // CUTSCENE_QUIET_MS). Their places then are parking spots: sent as such they pulled the copies elsewhere
         // 160 units away for a moment (a player "born" far ahead).
@@ -252,6 +268,27 @@ namespace
         // hitpoints when it comes up); client: the host's hitpoints being applied, damage dropped
         std::unordered_map<uint32_t, uint32_t> damageables;
         std::unordered_map<uint32_t, uint32_t> physics;          // client: each character's physics behaviour (FindPhysics)
+        std::unordered_map<uint32_t, uint32_t> jackings;         // actor -> CJackingBehaviour (vtable 0x820123B4)
+        // StartJacking (sub_82120C08) overwrites titanActor + 8 with a generic "JackedCharacterN" hash.
+        // Keep the original pre-jack network ID per actor while the renamed hash matches so NameOf() stays stable.
+        struct RenamedActor { uint64_t origName = 0, renamedName = 0; };
+        std::unordered_map<uint32_t, RenamedActor> origNames;
+        // Pending and deduplicated CMJ1 jack/stun events.
+        struct JackEvent
+        {
+            uint32_t slot = 0;
+            uint32_t action = 0;
+            uint64_t titanName = 0;
+            uint64_t queuedAt = 0;
+            uint64_t lastTryAt = 0;
+            int tries = 0;
+        };
+        std::vector<JackEvent> jackEvents;
+        std::deque<uint32_t> jacksDone[mp::MAX_PLAYERS];
+        uint32_t jackSequence = 0;
+        bool applyingJack = false;
+        std::unordered_map<uint64_t, uint64_t> lastStunSent;
+        uint32_t titanInterests[mp::MAX_PLAYERS]{};  // remote riding titan's camera interest removed in LocalCamera
         std::unordered_map<uint64_t, uint64_t> characterSnapAt;  // client: a character's last move through its physics
         float characterSnap = CHARACTER_SNAP;
         uint64_t characterSnaps = 0;
@@ -310,6 +347,7 @@ namespace
     void IoLoop(Net* n)
     {
         std::vector<uint8_t> buffer(2048);
+        std::vector<uint8_t> relayPayload;
         std::unordered_map<uint64_t, uint32_t> counts;
         uint64_t second = 0;
         while (n->ioRun.load())
@@ -330,22 +368,42 @@ namespace
                                            reinterpret_cast<sockaddr*>(&from), &fromSize));
                     if (got <= 0)
                         break;
+                    uint32_t fromIp = ntohl(from.sin_addr.s_addr);
+                    int fromPort = ntohs(from.sin_port);
+                    const uint8_t* pktData = buffer.data();
+                    size_t pktSize = size_t(got);
+                    uint32_t virtIp = 0;
+                    int virtPort = 0;
+                    mp::relay::InboundResult rr =
+                        mp::relay::OnPacket(fromIp, fromPort, pktData, pktSize, virtIp, virtPort, relayPayload);
+                    if (rr == mp::relay::InboundResult::Consumed)
+                        continue;
+                    if (rr == mp::relay::InboundResult::Rewritten)
+                    {
+                        fromIp = virtIp;
+                        fromPort = virtPort;
+                        from.sin_addr.s_addr = htonl(virtIp);
+                        from.sin_port = htons(uint16_t(virtPort));
+                        pktData = relayPayload.data();
+                        pktSize = relayPayload.size();
+                    }
                     uint64_t sender = uint64_t(from.sin_addr.s_addr) << 16 | from.sin_port;
                     if (++counts[sender] > 600 || counts.size() > 4096)
                         continue;
-                    if (mp::nat::OnPacket(buffer.data(), size_t(got)))
+                    if (mp::nat::OnPacket(pktData, pktSize))
                         continue;
-                    if (got >= 4 && Get32(buffer.data()) == mp::lobby::MAGIC)
+                    if (pktSize >= 4 && Get32(pktData) == mp::lobby::MAGIC)
                     {
-                        mp::lobby::OnPacket(ntohl(from.sin_addr.s_addr), ntohs(from.sin_port), buffer.data(), size_t(got));
+                        mp::lobby::OnPacket(fromIp, fromPort, pktData, pktSize);
                         continue;
                     }
                     std::lock_guard<std::mutex> lock(n->queueMutex);
                     if (n->queue.size() >= 4096)
                         n->queue.pop_front();
-                    n->queue.push_back({ from, std::vector<uint8_t>(buffer.begin(), buffer.begin() + got) });
+                    n->queue.push_back({ from, std::vector<uint8_t>(pktData, pktData + pktSize) });
                 }
             }
+            mp::relay::IoTick();
             mp::lobby::IoTick();
         }
     }
@@ -485,7 +543,75 @@ namespace
         StoreBE32(guest, bits);
     }
 
-    uint64_t NameOf(uint32_t actor) { return (uint64_t(LoadBE32(actor + 8)) << 32) | LoadBE32(actor + 12); }
+    uint64_t RawNameOf(uint32_t actor) { return (uint64_t(LoadBE32(actor + 8)) << 32) | LoadBE32(actor + 12); }
+
+    uint64_t NameOf(uint32_t actor)
+    {
+        uint64_t raw = RawNameOf(actor);
+        auto& map = N().origNames;
+        if (auto it = map.find(actor); it != map.end() && it->second.renamedName == raw)
+            return it->second.origName;
+        return raw;
+    }
+
+    uint32_t FindJackingBehaviour(Net& n, uint32_t actor)
+    {
+        if (!GuestPointer(actor))
+            return 0;
+        if (auto it = n.jackings.find(actor); it != n.jackings.end())
+        {
+            uint32_t b = it->second;
+            if (GuestPointer(b) && LoadBE32(b) == JACKING_VTABLE && LoadBE32(b + BEHAVIOUR_ACTOR) == actor)
+                return b;
+            n.jackings.erase(it);
+        }
+        auto test = [&](uint32_t b) { return GuestPointer(b) && LoadBE32(b) == JACKING_VTABLE && LoadBE32(b + BEHAVIOUR_ACTOR) == actor; };
+        bool cached = LoadBE32(BEHAVIOURS_CACHE_OWNER) == actor;
+        uint32_t count = cached ? LoadBE32(BEHAVIOURS_CACHE_COUNT) : *g_memory.Translate(actor + 48);
+        uint32_t list = cached ? BEHAVIOURS_CACHE : LoadBE32(actor + 32);
+        for (uint32_t i = 0; i < std::min<uint32_t>(count, 64u) && (cached || GuestPointer(list)); ++i)
+            if (uint32_t b = LoadBE32(list + 4 * i); test(b))
+                return n.jackings[actor] = b;
+        uint32_t controller = LoadBE32(actor + 0x1C);
+        for (uint32_t o = 0; GuestPointer(controller) && o < 0x400; o += 4)
+            if (uint32_t b = LoadBE32(controller + o); test(b))
+                return n.jackings[actor] = b;
+        return 0;
+    }
+
+    // The titan actor currently ridden by Crash `crashActor`, or 0 if on foot.
+    uint32_t JackedTitanOfActor(Net& n, uint32_t crashActor)
+    {
+        if (!GuestPointer(crashActor))
+            return 0;
+        if (uint32_t jb = FindJackingBehaviour(n, crashActor))
+        {
+            uint32_t ptr = LoadBE32(jb + 36);
+            uint32_t titan = GuestPointer(ptr) ? LoadBE32(ptr) : 0;
+            if (GuestPointer(titan) && titan != crashActor)
+                return titan;
+        }
+        for (uint32_t k = 0; k < 2; ++k)
+        {
+            uint32_t cur = LoadBE32(GAME_DATABASE + 16 + 4 * k), other = LoadBE32(GAME_DATABASE + 24 + 4 * k);
+            if (!GuestPointer(cur) || !GuestPointer(other) || cur == other)
+                continue;
+            if (cur == crashActor)
+                return other;
+            if (other == crashActor)
+                return cur;
+        }
+        return 0;
+    }
+
+    uint32_t JackedTitanOfPlayer(Net& n, uint32_t index) { return JackedTitanOfActor(n, PlayerActor(index)); }
+
+    // The actor currently controlled by player `index`: its jacked titan if riding, else its Crash.
+    uint32_t ActivePlayerActor(Net& n, uint32_t index)
+    {
+        uint32_t titan = JackedTitanOfPlayer(n, index);
+        return titan ? titan : PlayerActor(index);
+    }
 
     // Every actor the stream manager holds: the global room and each room.
     std::vector<uint32_t> Actors()
@@ -870,8 +996,8 @@ namespace
     {
         if (n.role == Role::Client)
         {
-            sendto(n.sock, reinterpret_cast<const char*>(data), int(size), 0, reinterpret_cast<const sockaddr*>(&n.peer),
-                   sizeof(n.peer));
+            if (n.peer.sin_addr.s_addr)
+                mp::net::SendTo(ntohl(n.peer.sin_addr.s_addr), ntohs(n.peer.sin_port), data, size);
             return;
         }
         sockaddr_in to[mp::MAX_PLAYERS];
@@ -880,9 +1006,8 @@ namespace
             memcpy(to, n.clients, sizeof(to));
         }
         for (uint32_t k = 1; k < n.players; ++k)
-            if (k != except)
-                sendto(n.sock, reinterpret_cast<const char*>(data), int(size), 0, reinterpret_cast<const sockaddr*>(&to[k]),
-                       sizeof(to[k]));
+            if (k != except && to[k].sin_addr.s_addr)
+                mp::net::SendTo(ntohl(to[k].sin_addr.s_addr), ntohs(to[k].sin_port), data, size);
     }
 
     void Flush(Net& n, std::vector<uint8_t>& packet, uint32_t count)
@@ -934,7 +1059,9 @@ namespace
                     uint32_t bits = Get32(buffer + 20 + sizeof(XINPUT_GAMEPAD) + i * 4);
                     memcpy(&n.remotePos[slot][i], &bits, 4);
                 }
-                n.remoteInPlay[slot] = Get32(buffer + 32 + sizeof(XINPUT_GAMEPAD)) & 1;
+                uint32_t flags = Get32(buffer + 32 + sizeof(XINPUT_GAMEPAD));
+                n.remoteInPlay[slot] = (flags & 1) != 0;
+                n.remoteRiding[slot] = (flags & 2) != 0;
                 n.remotePosAt[slot] = mp::NowMs();
             }
             if (mp::Trace() && n.remotePad[slot].wButtons != before)
@@ -977,6 +1104,220 @@ namespace
             n.hits.push_back(hit);
     }
 
+    void SendJack(Net& n, uint32_t action, uint64_t titanName)
+    {
+        if (n.role == Role::None || !titanName)
+            return;
+        std::vector<uint8_t> packet;
+        Put32(packet, JACK_MAGIC);
+        Put32(packet, n.slot);
+        Put32(packet, ++n.jackSequence);
+        Put32(packet, action);
+        Put32(packet, uint32_t(titanName >> 32));
+        Put32(packet, uint32_t(titanName));
+        for (int copy = 0; copy < 2; ++copy)
+            SendToPeers(n, packet.data(), packet.size());
+    }
+
+    void ReceiveJack(Net& n, const uint8_t* buffer, int got, const sockaddr_in& from)
+    {
+        if (got < int(JACK_PACKET))
+            return;
+        uint32_t slot = Get32(buffer + 4), sequence = Get32(buffer + 8), action = Get32(buffer + 12);
+        uint64_t titanName = (uint64_t(Get32(buffer + 16)) << 32) | Get32(buffer + 20);
+        if (slot >= mp::MAX_PLAYERS || slot == n.slot || !titanName)
+            return;
+        if (n.role == Role::Host)
+        {
+            std::lock_guard<std::mutex> lock(n.padMutex);
+            if (n.lobbyClient[slot] && !SameAddress(from, n.clients[slot]))
+                return;
+        }
+        std::deque<uint32_t>& done = n.jacksDone[slot];
+        if (std::find(done.begin(), done.end(), sequence) != done.end())
+            return;
+        done.push_back(sequence);
+        if (done.size() > 64)
+            done.pop_front();
+        if (n.role == Role::Host)
+            SendToPeers(n, buffer, size_t(got), slot);
+        if (action == JACK_END)
+        {
+            // Cancel any pending START for this slot so an old mount retry cannot re-mount after dismount.
+            std::erase_if(n.jackEvents, [&](const Net::JackEvent& e) { return e.slot == slot && e.action == JACK_START; });
+        }
+        n.jackEvents.push_back({ slot, action, titanName, mp::NowMs(), 0, 0 });
+    }
+
+    void ApplyJacks(PPCContext& ctx, uint8_t* base, Net& n)
+    {
+        uint64_t now = mp::NowMs();
+        // Self-healing dismount: if a remote player's copy is still riding a titan while its owner's pad
+        // reports on-foot for >1.5 s (e.g. a lost JACK_END packet or an unintended mirrored-B mount), dismount it.
+        for (uint32_t slot = 0; slot < n.players && slot < mp::MAX_PLAYERS; ++slot)
+        {
+            uint32_t index = LocalIndex(n.slot, slot);
+            if (!index)
+                continue;
+            uint32_t riding = JackedTitanOfPlayer(n, index);
+            bool ownerRiding = false;
+            uint64_t ownerAt = 0;
+            {
+                std::lock_guard<std::mutex> lock(n.padMutex);
+                ownerRiding = n.remoteRiding[slot];
+                ownerAt = n.remotePosAt[slot];
+            }
+            if (riding && ownerAt && now - ownerAt <= 1500 && !ownerRiding)
+            {
+                if (!n.remoteNotRidingSince[slot])
+                    n.remoteNotRidingSince[slot] = now;
+                else if (now - n.remoteNotRidingSince[slot] >= 1500)
+                {
+                    n.remoteNotRidingSince[slot] = 0;
+                    if (uint32_t crashJb = FindJackingBehaviour(n, PlayerActor(index)))
+                    {
+                        n.applyingJack = true;
+                        PPCContext call = ctx;
+                        call.r3.u64 = crashJb;
+                        sub_821212C8(call, base);
+                        n.applyingJack = false;
+                        Log("[mp] %s: auto-dismounted remote slot %u from titan %08X (owner on foot)",
+                            n.role == Role::Host ? "host" : "client", slot + 1, uint32_t(NameOf(riding)));
+                    }
+                }
+            }
+            else
+                n.remoteNotRidingSince[slot] = 0;
+        }
+
+        if (n.jackEvents.empty())
+            return;
+        std::unordered_map<uint64_t, uint32_t> byName;
+        for (uint32_t actor : Actors())
+            byName[NameOf(actor)] = actor;
+
+        std::vector<Net::JackEvent> remaining;
+        for (Net::JackEvent& ev : n.jackEvents)
+        {
+            if (now - ev.queuedAt > 2000 || ev.tries >= 10)
+                continue;
+            if (ev.lastTryAt && now - ev.lastTryAt < 100)
+            {
+                remaining.push_back(ev);
+                continue;
+            }
+            ev.lastTryAt = now;
+            ev.tries++;
+
+            if (ev.action == JACK_STUN)
+            {
+                auto it = byName.find(ev.titanName);
+                if (it == byName.end())
+                {
+                    remaining.push_back(ev);
+                    continue;
+                }
+                if (uint32_t titanJb = FindJackingBehaviour(n, it->second); titanJb && LoadBE32(titanJb + 1116) != 2)
+                {
+                    n.applyingJack = true;
+                    PPCContext call = ctx;
+                    call.r3.u64 = titanJb;
+                    call.f1.f64 = -1.0e9;
+                    __imp__sub_8211FD78(call, base);
+                    n.applyingJack = false;
+                    Log("[mp] %s: synced stun on titan %08X (from slot %u)",
+                        n.role == Role::Host ? "host" : "client", uint32_t(ev.titanName), ev.slot + 1);
+                }
+                continue;
+            }
+
+            uint32_t index = LocalIndex(n.slot, ev.slot);
+            if (!index)
+                continue;
+            uint32_t crashActor = PlayerActor(index);
+            if (!GuestPointer(crashActor))
+            {
+                remaining.push_back(ev);
+                continue;
+            }
+
+            if (ev.action == JACK_END)
+            {
+                uint32_t riding = JackedTitanOfActor(n, crashActor);
+                if (!riding)
+                    continue;
+                if (uint32_t crashJb = FindJackingBehaviour(n, crashActor))
+                {
+                    n.applyingJack = true;
+                    PPCContext call = ctx;
+                    call.r3.u64 = crashJb;
+                    sub_821212C8(call, base);
+                    n.applyingJack = false;
+                    Log("[mp] %s: synced jack END slot %u (titan %08X)",
+                        n.role == Role::Host ? "host" : "client", ev.slot + 1, uint32_t(ev.titanName));
+                }
+                continue;
+            }
+
+            if (ev.action == JACK_START)
+            {
+                auto it = byName.find(ev.titanName);
+                if (it == byName.end())
+                {
+                    remaining.push_back(ev);
+                    continue;
+                }
+                uint32_t titanActor = it->second;
+                if (JackedTitanOfActor(n, crashActor) == titanActor)
+                    continue;  // already mounted via mirrored input
+
+                // Force titan stunned if not already so StartJacking message is accepted.
+                if (uint32_t titanJb = FindJackingBehaviour(n, titanActor); titanJb && LoadBE32(titanJb + 1116) != 2)
+                {
+                    n.applyingJack = true;
+                    PPCContext call = ctx;
+                    call.r3.u64 = titanJb;
+                    call.f1.f64 = -1.0e9;
+                    __imp__sub_8211FD78(call, base);
+                    n.applyingJack = false;
+                }
+
+                // Bring remote Crash close to the titan if it drifted apart before mounting.
+                uint32_t cxf = LoadBE32(crashActor + 44), txf = LoadBE32(titanActor + 44);
+                if (GuestPointer(cxf) && GuestPointer(txf))
+                {
+                    float dx = LoadF(cxf + 48) - LoadF(txf + 48), dz = LoadF(cxf + 56) - LoadF(txf + 56);
+                    if (dx * dx + dz * dz > 4.0f)
+                        TeleportPlayer(ctx, base, crashActor, LoadF(txf + 48), LoadF(txf + 52) + 0.2f, LoadF(txf + 56) + 0.8f);
+                }
+
+                uint32_t crashJb = FindJackingBehaviour(n, crashActor);
+                if (!crashJb)
+                {
+                    remaining.push_back(ev);
+                    continue;
+                }
+                n.applyingJack = true;
+                uint64_t origName = NameOf(titanActor);
+                PPCContext call = ctx;
+                call.r3.u64 = crashJb;
+                call.r4.u64 = titanActor;
+                __imp__sub_82120C08(call, base);
+                uint64_t newRaw = RawNameOf(titanActor);
+                if (newRaw != origName)
+                    n.origNames[titanActor] = { origName, newRaw };
+                n.applyingJack = false;
+
+                bool ok = JackedTitanOfActor(n, crashActor) == titanActor;
+                Log("[mp] %s: synced jack START slot %u -> titan %08X (ok=%d, try=%d)",
+                    n.role == Role::Host ? "host" : "client", ev.slot + 1, uint32_t(ev.titanName), ok ? 1 : 0, ev.tries);
+                if (!ok)
+                    remaining.push_back(ev);
+            }
+        }
+        n.jackEvents = std::move(remaining);
+    }
+
     void HostReceive(Net& n)
     {
         uint8_t buffer[256];
@@ -986,8 +1327,11 @@ namespace
             int got = 0;
             if (!PopPacket(n, buffer, sizeof(buffer), got, from))
                 break;
-            if (got >= 4 && Get32(buffer) == HIT_MAGIC)
+            uint32_t magic = got >= 4 ? Get32(buffer) : 0;
+            if (magic == HIT_MAGIC)
                 ReceiveHit(n, buffer, got, from);
+            else if (magic == JACK_MAGIC)
+                ReceiveJack(n, buffer, got, from);
             else
                 ReceivePad(n, buffer, got, from);
         }
@@ -1025,7 +1369,7 @@ namespace
             }
             n.applyingHit = true;
             n.hitSlot = hit.slot;
-            LandHit(ctx, base, damageable, double(hit.delta), PlayerActor(LocalIndex(n.slot, hit.slot)));
+            LandHit(ctx, base, damageable, double(hit.delta), ActivePlayerActor(n, LocalIndex(n.slot, hit.slot)));
             n.applyingHit = false;
             n.hitSlot = ~0u;
             n.hitsApplied++;
@@ -1133,6 +1477,7 @@ namespace
     {
         HostReceive(n);
         ApplyHits(ctx, base, n);
+        ApplyJacks(ctx, base, n);
         HostTestTeleport(ctx, base);
         uint64_t now = mp::NowMs();
         n.frames++;
@@ -1144,6 +1489,19 @@ namespace
         {
             n.lastFull = now;
             std::erase_if(n.brokenUntil, [&](const auto& b) { return now >= b.second + 1000; });
+            // Publish host's unlocked moves bitmask (0x824A8278, 44 int32 entries, -1 = end) and max HP to clients.
+            uint32_t movesMask = 0;
+            for (uint32_t i = 0; i < 44; ++i)
+            {
+                int32_t move = int32_t(LoadBE32(0x824A8278 + 4 * i));
+                if (move < 0)
+                    break;
+                if (move < 32)
+                    movesMask |= 1u << uint32_t(move);
+            }
+            float p1Max = mp::PlayerMaxHitpoints(0);
+            uint16_t maxHp = p1Max >= 10.0f && p1Max <= 1000.0f ? uint16_t(p1Max + 0.5f) : 0;
+            mp::lobby::SetHostProgress(movesMask, maxHp);
         }
 
         std::vector<uint32_t> actors = Actors();
@@ -1240,6 +1598,11 @@ namespace
                 uint32_t bits = Get32(buffer + 20);
                 memcpy(&stage.strength, &bits, 4);
                 n.stages.push_back(stage);
+                continue;
+            }
+            if (got >= int(JACK_PACKET) && Get32(buffer) == JACK_MAGIC)
+            {
+                ReceiveJack(n, buffer, got, from);
                 continue;
             }
             if (got < int(HEADER) || Get32(buffer) != MAGIC)
@@ -1359,28 +1722,45 @@ namespace
             }
             if (IsCharacter(it->second))
             {
-                // How far this machine's own update had taken it from the host's place (stats).
-                // The transform alone only moved the picture: the client's own physics kept the character where its
-                // AI took it (up to 15 units away in a fight), and its hits, the players' hits on it and its
-                // accessories were there. Past CHARACTER_SNAP it goes to the host's place through its physics.
-                float dx = LoadF(xform + 48) - r.m[9], dy = LoadF(xform + 52) - r.m[10], dz = LoadF(xform + 56) - r.m[11];
-                float drift = std::sqrt(dx * dx + dy * dy + dz * dz);
-                n.maxDrift = std::max(n.maxDrift, drift);
-                uint64_t& snapAt = n.characterSnapAt[name];
-                if (drift > n.characterSnap && r.hitpoints != 0 && mp::NowMs() - snapAt >= CHARACTER_SNAP_MS)
-                    if (uint32_t physics = FindPhysics(n, it->second))
+                // A titan currently ridden by any player is driven by its rider's mirrored pad + owner position
+                // (CorrectRemotePlayers / Steer), never overwritten as an AI-driven enemy by ClientApply.
+                bool riddenByPlayer = false;
+                for (uint32_t pi = 0; pi < n.players && pi < mp::MAX_PLAYERS; ++pi)
+                    if (JackedTitanOfPlayer(n, pi) == it->second)
                     {
-                        snapAt = mp::NowMs();
-                        TeleportPhysics(ctx, base, physics, r.m[9], r.m[10], r.m[11]);
-                        n.characterSnaps++;
-                        if (mp::Trace() && drift > 2.0f)
-                            Log("[mp] client: %08X moved %.1f to the host's (%.1f, %.1f, %.1f), hp %.1f", uint32_t(name), drift,
-                                r.m[9], r.m[10], r.m[11], r.hitpoints);
+                        riddenByPlayer = true;
+                        break;
                     }
-                for (int row = 0; row < 4; ++row)
-                    for (int c = 0; c < 3; ++c)
-                        StoreF(xform + row * 16 + c * 4, r.m[row * 3 + c]);
-                n.applied++;
+                if (!riddenByPlayer)
+                {
+                    // How far this machine's own update had taken it from the host's place (stats).
+                    // The transform alone only moved the picture: the client's own physics kept the character where its
+                    // AI took it (up to 15 units away in a fight), and its hits, the players' hits on it and its
+                    // accessories were there. Past CHARACTER_SNAP it goes to the host's place through its physics.
+                    float dx = LoadF(xform + 48) - r.m[9], dy = LoadF(xform + 52) - r.m[10], dz = LoadF(xform + 56) - r.m[11];
+                    float drift = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    n.maxDrift = std::max(n.maxDrift, drift);
+                    uint64_t& snapAt = n.characterSnapAt[name];
+                    // Over real internet latency (>40 ms), widen the enemy snap threshold slightly with RTT so
+                    // moving enemies don't micro-teleport every 200 ms.
+                    uint32_t pingMs = mp::lobby::MyPingMs();
+                    float effSnap = pingMs > 40 ? std::clamp(n.characterSnap + float(pingMs) * 0.005f, n.characterSnap, 1.85f)
+                                                : n.characterSnap;
+                    if (drift > effSnap && r.hitpoints != 0 && mp::NowMs() - snapAt >= CHARACTER_SNAP_MS)
+                        if (uint32_t physics = FindPhysics(n, it->second))
+                        {
+                            snapAt = mp::NowMs();
+                            TeleportPhysics(ctx, base, physics, r.m[9], r.m[10], r.m[11]);
+                            n.characterSnaps++;
+                            if (mp::Trace() && drift > 2.0f)
+                                Log("[mp] client: %08X moved %.1f to the host's (%.1f, %.1f, %.1f), hp %.1f", uint32_t(name), drift,
+                                    r.m[9], r.m[10], r.m[11], r.hitpoints);
+                        }
+                    for (int row = 0; row < 4; ++row)
+                        for (int c = 0; c < 3; ++c)
+                            StoreF(xform + row * 16 + c * 4, r.m[row * 3 + c]);
+                    n.applied++;
+                }
             }
             ApplyHitpoints(ctx, base, n, it->second, r, name);
         }
@@ -1431,9 +1811,15 @@ namespace mp
         uint32_t max = damageable ? LoadBE32(damageable + 68) : 0, hp = damageable ? LoadBE32(damageable + DAMAGEABLE_HITPOINTS) : 0;
         if (!GuestPointer(max) || !GuestPointer(hp) || value <= 0)
             return;
+        float oldMax = LoadF(max), oldHp = LoadF(hp);
         StoreF(max, value);
-        if (LoadF(hp) > value)
+        if (oldHp > value)
             StoreF(hp, value);
+        else if (oldMax > 0 && std::abs(oldHp - oldMax) < 0.1f && value > oldMax)
+            StoreF(hp, value);
+        uint32_t frac = LoadBE32(damageable + 72);
+        if (GuestPointer(frac))
+            StoreF(frac, std::clamp(LoadF(hp) / value, 0.0f, 1.0f));
     }
 
     float PlayerMaxHitpoints(uint32_t index)
@@ -1507,7 +1893,7 @@ namespace mp
         // hit what the player missed there, or missed what it hit (the big mojo plant by the ice).
         if (n.role == Role::Host && delta < 0 && !n.applyingHit && damager && !IsPlayerActor(actor))
             for (uint32_t i = 1; i < n.players && i < MAX_PLAYERS; ++i)
-                if (PlayerActor(i) == damager)
+                if (PlayerActor(i) == damager || JackedTitanOfPlayer(n, i) == damager)
                 {
                     n.copyHitsDropped++;
                     return 0.0;
@@ -1531,8 +1917,9 @@ namespace mp
                 return delta;
         if (!n.latest.count(NameOf(actor)))
             return delta;
-        // This machine's player's own hit: it lands here now (the break, the mojo) and goes to the host.
-        if (damager && damager == PlayerActor(0) && !IsPlayerActor(actor))
+        // This machine's player's own hit (on foot or riding a titan): it lands here now and goes to the host.
+        uint32_t localActive = ActivePlayerActor(n, 0);
+        if (damager && (damager == PlayerActor(0) || damager == localActive) && !IsPlayerActor(actor))
         {
             uint64_t name = NameOf(actor), now = NowMs();
             n.predictedUntil[name] = now + PREDICTED_MS;
@@ -1546,6 +1933,30 @@ namespace mp
         }
         n.damageDropped++;
         return 0.0;
+    }
+
+    void StaminaChanged(uint32_t jackingBehaviour, double delta, uint32_t stateBefore, uint32_t stateAfter)
+    {
+        if (!Enabled() || !GuestPointer(jackingBehaviour))
+            return;
+        Net& n = N();
+        uint32_t actor = LoadBE32(jackingBehaviour + BEHAVIOUR_ACTOR);
+        if (!GuestPointer(actor))
+            return;
+        n.jackings[actor] = jackingBehaviour;
+        if (n.role == Role::None || n.applyingJack || delta >= 0.0)
+            return;
+        if (stateBefore != 2 && stateAfter == 2)
+        {
+            uint64_t name = NameOf(actor), now = NowMs();
+            uint64_t& last = n.lastStunSent[name];
+            if (!last || now - last >= 1500)
+            {
+                last = now;
+                SendJack(n, JACK_STUN, name);
+                Log("[mp] %s: titan %08X stunned -> broadcast", n.role == Role::Host ? "host" : "client", uint32_t(name));
+            }
+        }
     }
 
     // How far the players may go apart (CRASH_MP_LEASH, units on the ground; 0 = no limit, the default: the
@@ -1609,8 +2020,18 @@ namespace mp
                 inPlay = n.remoteInPlay[slot];
                 at = n.remotePosAt[slot];
             }
-            uint32_t actor = index ? PlayerActor(index) : 0, xform = actor ? LoadBE32(actor + 44) : 0;
+            uint32_t ridingTitan = index ? JackedTitanOfPlayer(n, index) : 0;
+            uint32_t actor = index ? (ridingTitan ? ridingTitan : PlayerActor(index)) : 0;
+            uint32_t xform = actor ? LoadBE32(actor + 44) : 0;
             if (!GuestPointer(xform) || !inPlay || !at || now - at > 1000 || !mp::PlayerOnFoot(index) || mp::HitpointsHeld(index))
+                continue;
+            // Don't teleport a remote Crash while its owner is riding a titan and we haven't mounted yet (or vice versa).
+            bool ownerRiding = false;
+            {
+                std::lock_guard<std::mutex> lock(n.padMutex);
+                ownerRiding = n.remoteRiding[slot];
+            }
+            if (ownerRiding != (ridingTitan != 0))
                 continue;
             float* last = n.lastRecordPos[index];
             if (std::abs(last[0] - want[0]) + std::abs(last[1] - want[1]) + std::abs(last[2] - want[2]) > 0.05f)
@@ -1635,11 +2056,15 @@ namespace mp
             n.lastSnap[index] = now;
             n.snapRepeats[index] = same ? n.snapRepeats[index] + 1 : 1;
             memcpy(prev, want, sizeof(want));
-            if (TeleportPlayer(ctx, base, actor, want[0], want[1], want[2]))
+            bool moved = ridingTitan
+                             ? TeleportPhysics(ctx, base, FindPhysics(n, ridingTitan), want[0], want[1], want[2])
+                             : TeleportPlayer(ctx, base, actor, want[0], want[1], want[2]);
+            if (moved)
             {
                 n.teleports++;
                 if (mp::Trace())
-                    Log("[mp] P%u (slot %u) off by %.2f: to its machine's (%.1f, %.1f, %.1f)", index + 1, slot + 1,
+                    Log("[mp] P%u%s (slot %u) off by %.2f: to its machine's (%.1f, %.1f, %.1f)", index + 1,
+                        ridingTitan ? " [titan]" : "", slot + 1,
                         std::sqrt(dx * dx + dy * dy + dz * dz), want[0], want[1], want[2]);
             }
         }
@@ -1657,7 +2082,9 @@ namespace mp
         if (cutscenes::CutscenePlaying())
             n.quietUntil = NowMs() + CUTSCENE_QUIET_MS;
         bool quiet = NowMs() < n.quietUntil;
-        uint32_t actor = mp::PlayerOnFoot(0) && !mp::HitpointsHeld(0) && !quiet ? PlayerActor(0) : 0, xf = actor ? LoadBE32(actor + 44) : 0;
+        uint32_t ridingTitan = mp::PlayerOnFoot(0) && !mp::HitpointsHeld(0) && !quiet ? JackedTitanOfPlayer(n, 0) : 0;
+        uint32_t actor = ridingTitan ? ridingTitan : (mp::PlayerOnFoot(0) && !mp::HitpointsHeld(0) && !quiet ? PlayerActor(0) : 0);
+        uint32_t xf = actor ? LoadBE32(actor + 44) : 0;
         bool inPlay = GuestPointer(xf);
         float distance = 0;
         if (inPlay)
@@ -1675,6 +2102,7 @@ namespace mp
             std::lock_guard<std::mutex> lock(n.padMutex);
             memcpy(n.myPos, pos, sizeof(pos));
             n.myInPlay = inPlay;
+            n.myRiding = ridingTitan != 0;
             n.awayX = away[0], n.awayZ = away[1];
         }
         uint64_t now = NowMs();
@@ -1751,11 +2179,12 @@ namespace mp
         float forward[2] = {0, 0};
         CameraForward(forward[0], forward[1]);
         float where[3];
-        bool inPlay;
+        bool inPlay, riding;
         {
             std::lock_guard<std::mutex> lock(n.padMutex);
             memcpy(where, n.myPos, sizeof(where));
             inPlay = n.myInPlay;
+            riding = n.myRiding;
         }
         for (float f : {forward[0], forward[1], where[0], where[1], where[2]})
         {
@@ -1763,7 +2192,7 @@ namespace mp
             memcpy(&bits, &f, 4);
             Put32(packet, bits);
         }
-        Put32(packet, inPlay ? 1 : 0);
+        Put32(packet, (inPlay ? 1u : 0u) | (riding ? 2u : 0u));
         SendToPeers(n, packet.data(), packet.size());
     }
 
@@ -1776,7 +2205,10 @@ namespace mp
         if (!n.remoteInPlay[slot] || !at || NowMs() - at > 1000 || !mp::PlayerOnFoot(index) || mp::HitpointsHeld(index) ||
             cutscenes::CutscenePlaying() || NowMs() < n.quietUntil)
             return false;
-        uint32_t actor = PlayerActor(index), xf = actor ? LoadBE32(actor + 44) : 0;
+        uint32_t ridingTitan = JackedTitanOfPlayer(n, index);
+        if (n.remoteRiding[slot] != (ridingTitan != 0))
+            return false;
+        uint32_t actor = ridingTitan ? ridingTitan : PlayerActor(index), xf = actor ? LoadBE32(actor + 44) : 0;
         if (!GuestPointer(xf))
             return false;
         float dx = n.remotePos[slot][0] - LoadF(xf + 48), dz = n.remotePos[slot][2] - LoadF(xf + 56);
@@ -1856,12 +2288,10 @@ namespace mp
         uint32_t cameras = LoadBE32(0x824A7A24 + 28 + 4 * 4);
         if (!GuestPointer(cameras))
             return;
-        for (uint32_t i = 1; i < MAX_PLAYERS; ++i)
-        {
-            uint32_t actor = PlayerActor(i), controller = actor ? LoadBE32(actor + 0x1C) : 0;
+        auto stripInterest = [&](uint32_t actor, uint32_t& interest, uint32_t i, bool titan) {
+            uint32_t controller = actor ? LoadBE32(actor + 0x1C) : 0;
             if (!GuestPointer(controller))
-                continue;
-            uint32_t& interest = n.interests[i];
+                return;
             if (!GuestPointer(interest) || LoadBE32(interest) != INTEREST_VTABLE || LoadBE32(interest + BEHAVIOUR_ACTOR) != actor)
             {
                 interest = 0;
@@ -1870,11 +2300,11 @@ namespace mp
                                                               LoadBE32(b + BEHAVIOUR_ACTOR) == actor)
                         interest = b;
                 if (!interest)
-                    continue;
+                    return;
             }
             uint8_t* flags = g_memory.Translate(interest + 0x3C);
             if (!(*flags & 0x40))
-                continue;
+                return;
             PPCContext call = ctx;
             call.r3.u64 = cameras;
             call.r4.u64 = LoadBE32(interest + 0x38);
@@ -1883,7 +2313,13 @@ namespace mp
             sub_821B2950(call, base);
             *flags &= ~0x40;
             if (mp::Trace())
-                Log("[mp] camera: player %u no longer framed here", i + 1);
+                Log("[mp] camera: player %u%s no longer framed here", i + 1, titan ? " (titan)" : "");
+        };
+        for (uint32_t i = 1; i < MAX_PLAYERS; ++i)
+        {
+            stripInterest(PlayerActor(i), n.interests[i], i, false);
+            if (uint32_t titan = JackedTitanOfPlayer(n, i))
+                stripInterest(titan, n.titanInterests[i], i, true);
         }
     }
 
@@ -1895,10 +2331,19 @@ namespace mp
         n.local.clear();
         n.damageables.clear();
         n.physics.clear();
+        n.jackings.clear();
+        n.origNames.clear();
+        n.jackEvents.clear();
+        n.lastStunSent.clear();
+        for (auto& d : n.jacksDone)
+            d.clear();
         n.characterSnapAt.clear();
         n.lastSequence = 0;
         memset(n.lookDone, 0, sizeof(n.lookDone));
         memset(n.interests, 0, sizeof(n.interests));
+        memset(n.titanInterests, 0, sizeof(n.titanInterests));
+        memset(n.remoteRiding, 0, sizeof(n.remoteRiding));
+        memset(n.remoteNotRidingSince, 0, sizeof(n.remoteNotRidingSince));
         memset(n.lastSnap, 0, sizeof(n.lastSnap));
         memset(n.snapRepeats, 0, sizeof(n.snapRepeats));
         Log("[mp] net: level up as %s, player %u of %u", n.role == Role::Host ? "host" : "client", n.slot + 1, n.players);
@@ -1929,7 +2374,10 @@ namespace mp
         if (n.role == Role::Host)
             HostTick(ctx, base, n);
         else if (n.role == Role::Client)
+        {
             ClientReceive(n);
+            ApplyJacks(ctx, base, n);
+        }
     }
 }
 
@@ -1962,6 +2410,74 @@ PPC_FUNC(sub_8220AC38)
     if (mp::Online())
         SpawnNames(ctx, base);
     __imp__sub_8220AC38(ctx, base);
+}
+
+// CJackingBehaviour::StartJacking(this, titanActor): preserve the titan's original pre-jack network ID
+// (sub_82120670 overwrites actor + 8 with a generic "JackedCharacterN" hash) and broadcast JACK_START when
+// this machine's local player mounts a titan.
+PPC_FUNC(sub_82120C08)
+{
+    uint32_t beh = ctx.r3.u32;
+    uint32_t titan = ctx.r4.u32;
+    Net& n = N();
+    uint32_t crashActor = GuestPointer(beh) ? LoadBE32(beh + BEHAVIOUR_ACTOR) : 0;
+    if (GuestPointer(crashActor))
+        n.jackings[crashActor] = beh;
+    uint64_t origTitanName = GuestPointer(titan) ? NameOf(titan) : 0;
+    __imp__sub_82120C08(ctx, base);
+    if (!mp::Enabled() || !GuestPointer(titan))
+        return;
+    uint64_t newRaw = RawNameOf(titan);
+    if (origTitanName && newRaw != origTitanName)
+        n.origNames[titan] = { origTitanName, newRaw };
+    if (n.role == Role::None || n.applyingJack || !GuestPointer(beh))
+        return;
+    uint32_t pJacked = LoadBE32(beh + 36);
+    uint32_t mounted = GuestPointer(pJacked) ? LoadBE32(pJacked) : 0;
+    if (mounted == titan && crashActor == PlayerActor(0) && origTitanName)
+    {
+        SendJack(n, JACK_START, origTitanName);
+        Log("[mp] %s: local player jacked titan %08X (raw %08X) -> broadcast",
+            n.role == Role::Host ? "host" : "client", uint32_t(origTitanName), uint32_t(newRaw));
+    }
+}
+
+// CJackingBehaviour::EndJacking(this, jacker, jacked, sendMsg): broadcast JACK_END when this machine's
+// local player dismounts a titan.
+PPC_FUNC(sub_82120D40)
+{
+    uint32_t beh = ctx.r3.u32;
+    Net& n = N();
+    uint32_t behActor = GuestPointer(beh) ? LoadBE32(beh + BEHAVIOUR_ACTOR) : 0;
+    uint32_t pJacked = GuestPointer(beh) ? LoadBE32(beh + 36) : 0;
+    uint32_t wasTitan = GuestPointer(pJacked) ? LoadBE32(pJacked) : 0;
+    uint64_t titanName = GuestPointer(wasTitan) ? NameOf(wasTitan) : 0;
+    __imp__sub_82120D40(ctx, base);
+    if (!mp::Enabled() || n.role == Role::None || n.applyingJack || !wasTitan || !titanName)
+        return;
+    uint32_t nowTitan = GuestPointer(pJacked) ? LoadBE32(pJacked) : 0;
+    if (!nowTitan && behActor == PlayerActor(0))
+    {
+        SendJack(n, JACK_END, titanName);
+        Log("[mp] %s: local player dismounted titan %08X -> broadcast",
+            n.role == Role::Host ? "host" : "client", uint32_t(titanName));
+    }
+}
+
+// IsMoveUnlocked(moveId): on an online client inside the host's level, reflect the host's unlocked
+// moves/upgrades (synced in ROSTER) in memory only so the client's local save is never altered.
+PPC_FUNC(sub_822161A8)
+{
+    if (mp::Online() && mp::lobby::IsClient() && mp::InLevel())
+    {
+        uint32_t mask = mp::lobby::HostMovesMask();
+        if (mask && ctx.r3.u32 < 32)
+        {
+            ctx.r3.u64 = (mask >> ctx.r3.u32) & 1u;
+            return;
+        }
+    }
+    __imp__sub_822161A8(ctx, base);
 }
 
 // CCharacterObject::~CCharacterObject (r3 = the drawable): its own jacked palette back before it
@@ -2049,7 +2565,7 @@ namespace mp::net
         n.lobbyClient[slot] = true;
     }
 
-    void SendTo(uint32_t ip, int port, const void* data, size_t size)
+    void SendRaw(uint32_t ip, int port, const void* data, size_t size)
     {
         Net& n = N();
         if (n.sock == INVALID_SOCKET)
@@ -2059,6 +2575,16 @@ namespace mp::net
         to.sin_addr.s_addr = htonl(ip);
         to.sin_port = htons(uint16_t(port));
         sendto(n.sock, static_cast<const char*>(data), int(size), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+    }
+
+    void SendTo(uint32_t ip, int port, const void* data, size_t size)
+    {
+        if (mp::relay::IsVirtual(ip))
+        {
+            mp::relay::SendToVirtual(ip, data, size);
+            return;
+        }
+        SendRaw(ip, port, data, size);
     }
 
     void Broadcast(int port, const void* data, size_t size)

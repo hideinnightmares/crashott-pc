@@ -4,6 +4,7 @@
 #include "mp.h"
 #include "mp_colors.h"
 #include "mp_nat.h"
+#include "mp_relay.h"
 #include "../diagnostics.h"
 
 #include <algorithm>
@@ -32,14 +33,16 @@ namespace mp::lobby
 {
     namespace
     {
-        constexpr uint32_t VERSION = 11;  // 2: the password goes hashed (PasswordHash); 3: cutscene skips in the roster; 4: positions in the pads;
+        constexpr uint32_t VERSION = 12;  // 2: the password goes hashed (PasswordHash); 3: cutscene skips in the roster; 4: positions in the pads;
                                          // 5: up to 8 players; 6: the players' colours (HELLO / PING: asked for, ROSTER: given);
                                          // 7: the players' skins (HELLO / PING / ROSTER); 8: cutscenes start together (PING: where a
                                          // client waits, ROSTER: the host's go);
                                          // 9: a client's hits go to the host (HIT packets, mp_net.cpp);
                                          // 10: hits carry the stage's strength, the host sends STAGE packets;
-                                         // 11: spawned actors named the same everywhere, only characters' transforms mirrored
-        constexpr uint64_t RESEND_MS = 500, TIMEOUT_MS = 6000, DISCOVER_MS = 1000, SERVER_TTL_MS = 3500, JOIN_TIMEOUT_MS = 6000;
+                                         // 11: spawned actors named the same everywhere, only characters' transforms mirrored;
+                                         // 12: host unlocked moves bitmask + max hitpoints in ROSTER, in-level reconnect window
+        constexpr uint64_t RESEND_MS = 500, TIMEOUT_MS = 6000, IN_GAME_TIMEOUT_MS = 15000, IN_GAME_CLIENT_TIMEOUT_MS = 18000, REJOIN_KEEP_MS = 60000;
+        constexpr uint64_t DISCOVER_MS = 1000, SERVER_TTL_MS = 3500, JOIN_TIMEOUT_MS = 6000;
         constexpr uint64_t SKIP_KEEP_MS = 20000;  // a client still not at the cutscene the host skipped: forgotten after this
         // Waiting for the others at a cutscene (HoldAtCutscene): at most this long, at a level's start (the loads) and
         // in it; a member not heard for MEMBER_QUIET_MS is not waited for.
@@ -75,10 +78,21 @@ namespace mp::lobby
             uint32_t startId = 0;
             uint32_t skipId = 0, skipNode = 0;  // the cutscenes the host skipped (a counter) and the last one's node
             uint32_t go = 0;  // the last cutscene everybody was let into (HoldAtCutscene; host: given, client: the host's)
+            uint32_t hostMovesMask = 0;  // unlocked moves bitmask (0..26) synced from host
+            uint16_t hostMaxHp = 0;      // host player 1 max hitpoints synced to clients
             uint64_t lastRoster = 0;
+            struct Departed
+            {
+                uint32_t token = 0, slot = 0, skin = 0;
+                uint8_t wanted = 0, colour = colors::NONE;
+                std::string name;
+                uint64_t leftAt = 0;
+            };
+            std::vector<Departed> departed;  // in-level timed-out clients allowed to reclaim their slot
             // client
             uint32_t token = 0, hostIp = 0;
             int hostPort = 0;
+            std::string roomCode;  // 6-char relay room code (empty for direct IP / LAN)
             std::string joinPassword, hostName;
             uint32_t slot = 0, rosterPlayers = 0;
             std::vector<Player> roster;
@@ -330,6 +344,8 @@ namespace mp::lobby
             w.Put32(s.skipId);
             w.Put32(s.skipNode);
             w.Put32(s.go);
+            w.Put32(s.hostMovesMask);
+            w.Put16(s.hostMaxHp);
             for (uint32_t slot = 1; slot < MAX_PLAYERS; ++slot)
                 if (s.members[slot].used)
                     Send(s.members[slot].ip, s.members[slot].port, w);
@@ -349,6 +365,7 @@ namespace mp::lobby
             if (s.state == State::Joined || s.state == State::Joining)
             {
                 // A client alone again: the game as it was (the level goes on without the mirror).
+                relay::Close();
                 mp::SetSession(false, 1);
                 net::SetRole(net::Role::None, 0, 1, 0, 0);
             }
@@ -394,6 +411,29 @@ namespace mp::lobby
                         Send(ip, port, w);
                         return;  // a repeated HELLO
                     }
+                // Allow a client that briefly timed out during a level to reclaim its original slot seamlessly.
+                if (s.inGame)
+                {
+                    for (auto it = s.departed.begin(); it != s.departed.end(); ++it)
+                    {
+                        if (it->token == token && now - it->leftAt <= REJOIN_KEEP_MS &&
+                            it->slot > 0 && it->slot < MAX_PLAYERS && !s.members[it->slot].used &&
+                            version == VERSION && (s.password.empty() || password == PasswordHash(s.password)))
+                        {
+                            uint32_t slot = it->slot;
+                            s.members[slot] = { true, token, name.empty() ? it->name : name, ip, port, now, 0, wanted, it->colour, skin };
+                            s.departed.erase(it);
+                            Log("[lobby] %s reconnected from %s into slot %u", s.members[slot].name.c_str(), FormatAddress(ip, port).c_str(), slot + 1);
+                            Writer w(WELCOME, s.sessionId);
+                            w.Put32(token);
+                            w.Put8(slot);
+                            Send(ip, port, w);
+                            ApplyHost(s);
+                            SendRoster(s);
+                            return;
+                        }
+                    }
+                }
                 Reason refuse = version != VERSION ? Reason::Version
                                 : s.inGame ? Reason::Started
                                 : !s.password.empty() && password != PasswordHash(s.password) ? Reason::Password
@@ -427,6 +467,21 @@ namespace mp::lobby
             uint32_t slot = 1;
             while (slot < MAX_PLAYERS && !(s.members[slot].used && s.members[slot].token == token))
                 ++slot;
+            if (slot >= MAX_PLAYERS && type == PING && s.inGame)
+            {
+                for (auto it = s.departed.begin(); it != s.departed.end(); ++it)
+                    if (it->token == token && now - it->leftAt <= REJOIN_KEEP_MS &&
+                        it->slot > 0 && it->slot < MAX_PLAYERS && !s.members[it->slot].used)
+                    {
+                        slot = it->slot;
+                        s.members[slot] = { true, token, it->name, ip, port, now, 0, it->wanted, it->colour, it->skin };
+                        s.departed.erase(it);
+                        Log("[lobby] %s auto-recovered into slot %u via ping", s.members[slot].name.c_str(), slot + 1);
+                        ApplyHost(s);
+                        SendRoster(s);
+                        break;
+                    }
+            }
             if (slot >= MAX_PLAYERS)
                 return;
             Member& m = s.members[slot];
@@ -465,7 +520,8 @@ namespace mp::lobby
             {
                 Log("[lobby] %s left", m.name.c_str());
                 m = {};
-                Compact(s);
+                if (!s.inGame)
+                    Compact(s);
                 ApplyHost(s);
                 SendRoster(s);
             }
@@ -474,20 +530,26 @@ namespace mp::lobby
         void HostTick(Session& s)
         {
             uint64_t now = NowMs();
+            uint64_t timeout = s.inGame ? IN_GAME_TIMEOUT_MS : TIMEOUT_MS;
             bool changed = false;
             for (uint32_t slot = 1; slot < MAX_PLAYERS; ++slot)
             {
                 Member& m = s.members[slot];
-                if (m.used && now - m.seenAt > TIMEOUT_MS)
+                if (m.used && now - m.seenAt > timeout)
                 {
                     Log("[lobby] %s timed out", m.name.c_str());
+                    if (s.inGame)
+                        s.departed.push_back({ m.token, slot, m.skin, m.wanted, m.colour, m.name, now });
                     m = {};
                     changed = true;
                 }
             }
+            if (!s.departed.empty())
+                std::erase_if(s.departed, [&](const Session::Departed& d) { return !s.inGame || now - d.leftAt > REJOIN_KEEP_MS; });
             if (changed)
             {
-                Compact(s);
+                if (!s.inGame)
+                    Compact(s);
                 ApplyHost(s);
             }
             if (ResolveColours(s))
@@ -585,9 +647,17 @@ namespace mp::lobby
                     roster.push_back(p);
                 }
                 uint32_t skipId = r.Get32(), skipNode = r.Get32(), go = r.Get32();
+                uint32_t hostMoves = r.Get32();
+                uint16_t hostMaxHp = uint16_t(r.Get16());
                 if (!r.ok)
                     return;
                 s.go = go;
+                if (s.hostMovesMask != hostMoves || s.hostMaxHp != hostMaxHp)
+                {
+                    s.hostMovesMask = hostMoves;
+                    s.hostMaxHp = hostMaxHp;
+                    Log("[lobby] synced host progress: moves=0x%08X, maxHp=%u", hostMoves, unsigned(hostMaxHp));
+                }
                 s.roster = roster;
                 {
                     uint8_t colours[MAX_PLAYERS];
@@ -664,12 +734,30 @@ namespace mp::lobby
             }
             if (s.state == State::Joining)
             {
-                if (now - s.joinedAt > JOIN_TIMEOUT_MS)
+                if (!s.roomCode.empty())
+                {
+                    relay::State rs = relay::GetState();
+                    if (rs == relay::State::Failed)
+                    {
+                        relay::Error err = relay::LastError();
+                        Fail(s, err == relay::Error::RoomNotFound ? Reason::RoomNotFound
+                                : err == relay::Error::RoomFull   ? Reason::Full
+                                                                  : Reason::NoAnswer);
+                        return;
+                    }
+                    if (rs != relay::State::Connected)
+                    {
+                        if (now - s.joinedAt > 10000)
+                            Fail(s, Reason::NoAnswer);
+                        return;
+                    }
+                }
+                if (now - s.joinedAt > (s.roomCode.empty() ? JOIN_TIMEOUT_MS : 10000))
                 {
                     Fail(s, Reason::NoAnswer);
                     return;
                 }
-                if (now - s.lastHello >= RESEND_MS)
+                if (!s.lastHello || now - s.lastHello >= RESEND_MS)
                 {
                     s.lastHello = now;
                     Writer w(HELLO, 0);
@@ -685,7 +773,8 @@ namespace mp::lobby
             }
             if (s.state == State::Joined)
             {
-                if (now - s.heardAt > TIMEOUT_MS)
+                uint64_t timeout = s.inGameHost ? IN_GAME_CLIENT_TIMEOUT_MS : TIMEOUT_MS;
+                if (now - s.heardAt > timeout)
                 {
                     Fail(s, Reason::HostLeft);
                     return;
@@ -787,8 +876,11 @@ namespace mp::lobby
                 g_s.password += char(std::toupper(uint8_t(*c)));
         ApplyHost(g_s);
         nat::Open(net::LocalPort(), g_s.localIp);  // the internet code, once the router and STUN answer
-        Log("[lobby] hosting on %s, code %s", FormatAddress(g_s.localIp, net::LocalPort()).c_str(),
-            EncodeCode(g_s.localIp, net::LocalPort()).c_str());
+        if (relay::Configured())
+            relay::OpenHost(g_s.localIp, net::LocalPort());
+        Log("[lobby] hosting on %s, code %s%s", FormatAddress(g_s.localIp, net::LocalPort()).c_str(),
+            EncodeCode(g_s.localIp, net::LocalPort()).c_str(),
+            relay::Configured() ? " (+ relay)" : "");
         return true;
     }
 
@@ -820,6 +912,42 @@ namespace mp::lobby
 
     bool Join(const std::string& codeOrAddress, const std::string& password)
     {
+        std::string roomCode;
+        if (relay::NormalizeRoomCode(codeOrAddress, roomCode))
+        {
+            if (!relay::Configured())
+            {
+                Log("[lobby] room code '%s' requires a relay server (CRASH_MP_RELAY or [multiplayer] relay)", codeOrAddress.c_str());
+                std::lock_guard<std::mutex> lock(g_mutex);
+                Fail(g_s, Reason::NoRelay);
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (g_s.state == State::Hosting)
+                return false;
+            auto servers = g_s.servers;
+            g_s = {};
+            g_s.servers = servers;
+            if (!net::IsOpen() && !net::Open(0))
+            {
+                Fail(g_s, Reason::PortTaken);
+                return false;
+            }
+            if (!relay::OpenClient(roomCode, LocalIp(), net::LocalPort()))
+            {
+                Fail(g_s, Reason::NoRelay);
+                return false;
+            }
+            g_s.state = State::Joining;
+            g_s.token = Random32();
+            g_s.hostIp = relay::HostVirtualIp();
+            g_s.hostPort = relay::VIRTUAL_PORT;
+            g_s.roomCode = roomCode;
+            g_s.joinPassword = password;
+            g_s.joinedAt = NowMs();
+            Log("[lobby] joining room %s via relay", relay::FormatRoomCode(roomCode).c_str());
+            return true;
+        }
         uint32_t ip;
         int port;
         if (!DecodeAddress(codeOrAddress, ip, port))
@@ -840,6 +968,7 @@ namespace mp::lobby
             Fail(g_s, Reason::PortTaken);
             return false;
         }
+        relay::Close();
         g_s.state = State::Joining;
         g_s.token = Random32();
         g_s.hostIp = ip, g_s.hostPort = port;
@@ -862,6 +991,7 @@ namespace mp::lobby
             }
             if (g_s.state == State::Hosting)
                 nat::Close();
+            relay::Close();
             if (g_s.state == State::Hosting)
                 for (uint32_t slot = 1; slot < MAX_PLAYERS; ++slot)
                     if (g_s.members[slot].used)
@@ -904,6 +1034,8 @@ namespace mp::lobby
         case Reason::NoAnswer: return pt ? "SEM RESPOSTA DO HOST" : "NO ANSWER FROM THE HOST";
         case Reason::HostLeft: return pt ? "O HOST SAIU" : "THE HOST LEFT";
         case Reason::PortTaken: return pt ? "PORTA EM USO" : "PORT IN USE";
+        case Reason::RoomNotFound: return pt ? "SALA NAO ENCONTRADA" : "ROOM NOT FOUND";
+        case Reason::NoRelay: return pt ? "SERVIDOR RELAY NAO CONFIGURADO" : "NO RELAY SERVER CONFIGURED";
         default: return "";
         }
     }
@@ -919,14 +1051,22 @@ namespace mp::lobby
     std::string InviteCode()
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        uint32_t ip;
-        int port;
-        if (g_s.state == State::Hosting && nat::PublicAddress(ip, port))
-            return EncodeCode(ip, port);
         if (g_s.state == State::Hosting)
+        {
+            if (std::string rc = relay::RoomCode(); !rc.empty())
+                return rc;
+            uint32_t ip;
+            int port;
+            if (nat::PublicAddress(ip, port))
+                return EncodeCode(ip, port);
             return EncodeCode(g_s.localIp, net::LocalPort());
+        }
         if (g_s.state == State::Joined || g_s.state == State::Joining)
+        {
+            if (!g_s.roomCode.empty())
+                return relay::FormatRoomCode(g_s.roomCode);
             return EncodeCode(g_s.hostIp, g_s.hostPort);
+        }
         return {};
     }
 
@@ -938,6 +1078,24 @@ namespace mp::lobby
 
     const char* InternetText(bool pt)
     {
+        if (relay::Configured())
+        {
+            switch (relay::GetState())
+            {
+            case relay::State::Resolving:
+            case relay::State::Connecting:
+                return pt ? "Internet: conectando ao relay..." : "Internet: connecting to relay...";
+            case relay::State::Connected:
+                return relay::AnyDirectPeer()
+                           ? (pt ? "Internet: online (P2P direto)" : "Internet: online (direct P2P)")
+                           : (pt ? "Internet: online (sala direta pronta)" : "Internet: online (direct room ready)");
+            case relay::State::Failed:
+                if (nat::GetState() != nat::State::Open)
+                    return pt ? "Internet: relay indisponivel" : "Internet: relay unreachable";
+                break;
+            default: break;
+            }
+        }
         switch (nat::GetState())
         {
         case nat::State::Working: return pt ? "Internet: verificando..." : "Internet: checking...";
@@ -952,7 +1110,13 @@ namespace mp::lobby
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_s.state == State::Hosting)
+        {
+            if (std::string rc = relay::RoomCode(); !rc.empty())
+                return "room " + rc;
             return FormatAddress(g_s.localIp, net::LocalPort());
+        }
+        if (!g_s.roomCode.empty())
+            return "room " + relay::FormatRoomCode(g_s.roomCode);
         return FormatAddress(g_s.hostIp, g_s.hostPort);
     }
 
@@ -1027,6 +1191,9 @@ namespace mp::lobby
         if (g_s.state != State::Hosting || !g_s.inGame)
             return;
         g_s.inGame = false;
+        g_s.departed.clear();
+        Compact(g_s);
+        ApplyHost(g_s);
         Log("[lobby] back in the menus: players can join again");
         SendRoster(g_s);
     }
@@ -1128,6 +1295,37 @@ namespace mp::lobby
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         return g_s.state == State::Hosting || g_s.state == State::Joined ? g_s.options.knockOutSeconds : 0;
+    }
+
+    uint32_t MyPingMs()
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        return g_s.state == State::Joined ? g_s.pingMs : 0;
+    }
+
+    void SetHostProgress(uint32_t movesMask, uint16_t maxHitpoints)
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_s.state != State::Hosting)
+            return;
+        if (g_s.hostMovesMask != movesMask || g_s.hostMaxHp != maxHitpoints)
+        {
+            g_s.hostMovesMask = movesMask;
+            g_s.hostMaxHp = maxHitpoints;
+            Log("[lobby] host progress updated: moves=0x%08X, maxHp=%u", movesMask, unsigned(maxHitpoints));
+        }
+    }
+
+    uint32_t HostMovesMask()
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        return g_s.state == State::Joined ? g_s.hostMovesMask : 0;
+    }
+
+    uint16_t HostMaxHitpoints()
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        return g_s.state == State::Joined ? g_s.hostMaxHp : 0;
     }
 
     // ---- codes -----------------------------------------------------------------------------------

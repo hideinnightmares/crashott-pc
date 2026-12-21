@@ -890,13 +890,18 @@ namespace mp
             g_p1 = p1, g_p1Since = NowMs();
         SpawnPlayers(ctx, base);
         // Players 3-8 come with the template's maximum (90), players 1 and 2 with the game's (30 at the
-        // start, more with the upgrades): they get player 1's.
-        float p1Max = PlayerMaxHitpoints(0);
-        for (uint32_t i = 2; i < MAX_PLAYERS; ++i)
-            if (p1Max > 0 && PlayerOnFoot(i) && PlayerMaxHitpoints(i) > 0 && PlayerMaxHitpoints(i) != p1Max)
+        // start, more with the upgrades): online clients also match the host's upgraded max hitpoints.
+        float targetMax = PlayerMaxHitpoints(0);
+        if (lobby::IsClient())
+            if (uint16_t hostMax = lobby::HostMaxHitpoints(); hostMax >= 10)
+                targetMax = float(hostMax);
+        uint32_t firstIndex = lobby::IsClient() ? 0u : 2u;
+        for (uint32_t i = firstIndex; i < MAX_PLAYERS; ++i)
+            if (targetMax > 0 && PlayerOnFoot(i) && PlayerMaxHitpoints(i) > 0 && std::abs(PlayerMaxHitpoints(i) - targetMax) > 0.1f)
             {
-                Log("[mp] player %u: maximum hitpoints %.0f -> %.0f (player 1's)", i + 1, PlayerMaxHitpoints(i), p1Max);
-                SetPlayerMaxHitpoints(i, p1Max);
+                Log("[mp] player %u: maximum hitpoints %.0f -> %.0f (%s)", i + 1, PlayerMaxHitpoints(i), targetMax,
+                    lobby::IsClient() ? "host's" : "player 1's");
+                SetPlayerMaxHitpoints(i, targetMax);
             }
         for (uint32_t i = 0; i < MAX_PLAYERS; ++i)
             if (PlayerOnFoot(i) && !HitpointsHeld(i) && PlayerHitpoints(i) > -0.5f && PlayerHitpoints(i) <= 0.0f)

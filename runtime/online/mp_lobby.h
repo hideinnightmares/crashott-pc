@@ -40,7 +40,7 @@ namespace mp::lobby
     constexpr uint32_t STABLE_PLAYERS = 4;  // more is experimental (the menu says so)
 
     enum class State { Off, Hosting, Searching, Joining, Joined, Failed };
-    enum class Reason : uint8_t { None, Full, Password, Kicked, Started, Version, NoAnswer, HostLeft, PortTaken };
+    enum class Reason : uint8_t { None, Full, Password, Kicked, Started, Version, NoAnswer, HostLeft, PortTaken, RoomNotFound, NoRelay };
 
     struct Player
     {
@@ -109,6 +109,12 @@ namespace mp::lobby
     void CutsceneHoldDone();
     bool IsClient();                       // joined to a host
     uint32_t KnockOutSeconds();          // 0 = the game's own
+    uint32_t MyPingMs();                 // client's measured RTT to host (0 if host/offline)
+    // Host's unlocked moves bitmask (0..26, from 0x824A8278) and max hitpoints synced in ROSTER so
+    // clients with fresh saves share the host's moves and health cap without altering their own save.
+    void SetHostProgress(uint32_t movesMask, uint16_t maxHitpoints);
+    uint32_t HostMovesMask();
+    uint16_t HostMaxHitpoints();
 
     // Codes.
     std::string EncodeCode(uint32_t ip, int port);

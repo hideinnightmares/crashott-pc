@@ -202,6 +202,9 @@ namespace settings
         // [multiplayer] name: the player's name online (A-Z 0-9, 12 letters), typed on the MULTIPLAYER
         // screens (online/mp_menu.cpp); empty = CRASH_MP_NAME or the OS user's (mp_lobby.h LocalName).
         std::string mpName;
+        // [multiplayer] relay: UDP rendezvous/relay server "host:port" for 6-letter direct room codes
+        // (online/mp_relay.h); empty = LAN / UPnP direct IP codes only. CRASH_MP_RELAY overrides.
+        std::string mpRelay;
         // [paths] game: the game folder (UTF-8), when it is not next to the exe (paths.h); set by the
         // folder picker on the first run.
         std::string gamePath;

@@ -120,6 +120,7 @@ namespace mp
         void SetRole(Role role, uint32_t slot, uint32_t players, uint32_t hostIp, int hostPort);
         void SetClientAddress(uint32_t slot, uint32_t ip, int port);
         void SendTo(uint32_t ip, int port, const void* data, size_t size);
+        void SendRaw(uint32_t ip, int port, const void* data, size_t size);  // bypasses virtual relay routing
         void Broadcast(int port, const void* data, size_t size);  // 255.255.255.255 (the LAN)
     }
     // Moves a Crash through its physics only (its partner stays where it is).
@@ -137,4 +138,7 @@ namespace mp
     // the host mirrors land here at once and go to the host (HIT packets); its other damage to them is 0
     // (the host's hitpoints come instead); on the host a remote player's copy deals none.
     double Hitpoints(uint32_t damageable, double delta, uint32_t damager);
+    // CJackingBehaviour::AdjustStamina (dev/dev_cheats.cpp's hook on sub_8211FD78): learns each actor's
+    // jacking behaviour and broadcasts a STUN event when a titan becomes stunned (state -> 2).
+    void StaminaChanged(uint32_t jackingBehaviour, double delta, uint32_t stateBefore, uint32_t stateAfter);
 }

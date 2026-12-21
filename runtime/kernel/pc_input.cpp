@@ -31,6 +31,7 @@ namespace input::pc
     {
         // Key state, written by the window thread. Bit 0: held. Bit 1: went down since the game's
         // last read (a press shorter than a game tick still counts once).
+        constexpr uint8_t HELD = 1, PRESSED = 2;
         std::array<std::atomic<uint8_t>, 256> g_keys{};
         std::atomic<int> g_wheelUp{ 0 }, g_wheelDown{ 0 };
         std::atomic<bool> g_focused{ false };
@@ -65,14 +66,64 @@ namespace input::pc
                 return char32_t(key);
             if (key >= VK_NUMPAD0 && key <= VK_NUMPAD9)
                 return char32_t('0' + (key - VK_NUMPAD0));
+            if (key == VK_OEM_PERIOD || key == VK_DECIMAL)
+                return U'.';
+            if (key == VK_OEM_MINUS || key == VK_SUBTRACT)
+                return U'-';
+            if (key == VK_OEM_1)
+                return U':';
             if (key == VK_RETURN)
                 return U'\r';
             return 0;
         }
 
+        std::string ReadClipboardAscii()
+        {
+            std::string out;
+#if defined(_WIN32) && !defined(CRASH_NO_WIN32_HEADERS)
+            if (!OpenClipboard(nullptr))
+                return out;
+            if (HANDLE h = GetClipboardData(CF_TEXT))
+            {
+                if (const char* p = static_cast<const char*>(GlobalLock(h)))
+                {
+                    for (; *p && out.size() < 64; ++p)
+                    {
+                        unsigned char ch = static_cast<unsigned char>(*p);
+                        if (ch == '\r' || ch == '\n')
+                            break;
+                        if (ch >= 32 && ch < 127)
+                            out.push_back(char(ch));
+                    }
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+#endif
+            return out;
+        }
+
         void Type(uint32_t key)
         {
-            char32_t c = g_textEntry ? TypedChar(key) : 0;
+            if (!g_textEntry)
+                return;
+            bool ctrl = (g_keys[VK_CONTROL].load() & HELD) || (g_keys[VK_LCONTROL].load() & HELD) || (g_keys[VK_RCONTROL].load() & HELD);
+            if (ctrl)
+            {
+                if (key == 'V')
+                {
+                    std::string clip = ReadClipboardAscii();
+                    if (!clip.empty())
+                    {
+                        std::lock_guard lock(g_typedMutex);
+                        for (char ch : clip)
+                            if (g_typed.size() < 64)
+                                g_typed += char32_t(static_cast<unsigned char>(ch));
+                    }
+                }
+                return;
+            }
+            char32_t c = TypedChar(key);
             if (!c)
                 return;
             std::lock_guard lock(g_typedMutex);
@@ -148,8 +199,6 @@ namespace input::pc
 
         std::atomic<uint8_t> g_device{ uint8_t(Device::Xbox) };
         std::atomic<uint32_t> g_promptGeneration{ 0 };
-
-        constexpr uint8_t HELD = 1, PRESSED = 2;
 
         settings::Controls Controls()
         {
@@ -531,6 +580,34 @@ namespace input::pc
         std::u32string typed;
         typed.swap(g_typed);
         return typed;
+    }
+
+    bool CopyClipboard(const std::string& text)
+    {
+#if defined(_WIN32) && !defined(CRASH_NO_WIN32_HEADERS)
+        if (text.empty() || !OpenClipboard(nullptr))
+            return false;
+        EmptyClipboard();
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
+        if (!mem)
+        {
+            CloseClipboard();
+            return false;
+        }
+        if (void* dst = GlobalLock(mem))
+        {
+            memcpy(dst, text.c_str(), text.size() + 1);
+            GlobalUnlock(mem);
+            SetClipboardData(CF_TEXT, mem);
+            CloseClipboard();
+            return true;
+        }
+        GlobalFree(mem);
+        CloseClipboard();
+#else
+        (void)text;
+#endif
+        return false;
     }
 
     // The game's image is fitted into the window with the picture's aspect and centred

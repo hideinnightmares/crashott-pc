@@ -82,8 +82,10 @@ namespace input::pc
     // of A. Arrows, Space (A), Esc (B), Backspace / Delete (X) and Tab (Y) stay menu keys.
     void SetTextEntry(bool on);
     bool TextEntry();
-    // The characters typed since the last call ('A'-'Z', '0'-'9', '\r'), real keys and script keys.
+    // The characters typed since the last call ('A'-'Z', '0'-'9', '.', ':', '-', '\r'), real keys, Ctrl+V paste, and script keys.
     std::u32string TakeTypedText();
+    // Copy UTF-8 / ASCII text to the OS clipboard (Windows; no-op elsewhere). Returns true on success.
+    bool CopyClipboard(const std::string& text);
 
     // ---- last device used, for the button icons ----
     enum class Device : uint8_t { Xbox, PlayStation, Keyboard };

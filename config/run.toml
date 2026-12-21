@@ -2029,3 +2029,250 @@ dev_invincible = true
 env = { CRASH_MP = "1", CRASH_MP_ROLE = "client", CRASH_MP_SLOT = "2", CRASH_MP_PLAYERS = "3", CRASH_MP_SUPPRESS = "none", CRASH_MP_TRACE = "1", CRASH_DEV_DAMAGE_DEBUG = "1", CRASH_RESTART_WINDOW = "1920,0,1920,1100" }
 input = [["@gameplay_ready"], [3, "SHOT"], [4, "LS", 1, 0, 2.5], [6.6, "X"], [7.0, "X"], [7.4, "X"], [7.8, "X"], [8.2, "X"], [8.6, "SHOT"], [9.0, "X"], [9.4, "X"], [10, "SHOT"], [12, "SHOT"], [14, "SHOT"], [18, "SHOT"]]
 expect = { exit = ["timeout"], events = ["gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'] }
+
+[profiles.mp_relay_host]
+description = "Host via direct relay room code (T1T-AN5, 6 letters): opens MULTIPLAYER > HOST GAME > LOAD GAME to HUB, waits for mp_relay_client, starts level and walks"
+test = false
+timeout = 75
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+skip_intros = true
+env = { CRASH_MP_NAME = "HOST", CRASH_MP_RELAY = "127.0.0.1:47820", CRASH_MP_ROOM = "T1TAN5", CRASH_MP_NAT = "0", CRASH_MP_TRACE = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "0,0,960,540" }
+input = [
+    ["@main_menu"], [2, "DOWN"], [2.5, "DOWN"], [3.2, "A"], [4.5, "A"], [5.5, "DOWN"], [6.0, "A"],
+    ["@save_slots"], [1.2, "A"],
+    ["@load_complete"], [1.0, "A"],
+    ["@hub"], [2, "SHOT"], [14, "SHOT"], [16, "A"],
+    ["@gameplay_ready"], [3, "SHOT"], [5, "LS", 1, 0, 2.0], [9, "SHOT"],
+]
+expect = { exit = ["timeout"], events = ["main_menu", "hub", "gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['\[relay\] room T1T-AN5 ready', '\[lobby\] level .* started with 2 player', '\[mp\] net: host'] }
+
+[profiles.mp_relay_client]
+description = "Client joining mp_relay_host via 6-letter relay room code (T1T-AN5): MULTIPLAYER > FIND GAME > ENTER CODE, waits in lobby, follows host into level"
+test = false
+timeout = 75
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+skip_intros = true
+env = { CRASH_MP_NAME = "FRIEND", CRASH_MP_RELAY = "127.0.0.1:47820", CRASH_MP_CODE = "T1TAN5", CRASH_MP_NAT = "0", CRASH_MP_TRACE = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "960,0,960,540" }
+input = [
+    ["@main_menu"], [2, "DOWN"], [2.5, "DOWN"], [3.2, "A"], [4.5, "DOWN"], [5.0, "A"], [6.0, "DOWN"], [6.5, "A"], [9, "SHOT"], [11, "START"], [14, "SHOT"],
+    ["@gameplay_ready"], [3, "SHOT"], [5, "LS", -1, 0, 2.0], [9, "SHOT"],
+]
+expect = { exit = ["timeout"], events = ["main_menu", "gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['\[relay\] joined room T1T-AN5', '\[lobby\] joined', '\[mp\] menu: following the host', '\[mp\] net: client'] }
+
+[profiles.mp_relay_cgnat_host]
+description = "Same as mp_relay_host with CRASH_MP_RELAY_ONLY=1 (simulates strict double CGNAT: 100% relayed, zero direct P2P)"
+test = false
+timeout = 60
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+skip_intros = true
+env = { CRASH_MP_NAME = "HOST", CRASH_MP_RELAY = "127.0.0.1:47820", CRASH_MP_RELAY_ONLY = "1", CRASH_MP_ROOM = "CGNAT1", CRASH_MP_NAT = "0", CRASH_MP_TRACE = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "0,0,960,540" }
+input = [
+    ["@main_menu"], [2, "DOWN"], [2.5, "DOWN"], [3.2, "A"], [4.5, "A"], [5.5, "DOWN"], [6.0, "A"],
+    ["@save_slots"], [1.2, "A"],
+    ["@load_complete"], [1.0, "A"],
+    ["@hub"], [2, "SHOT"], [14, "SHOT"], [16, "A"],
+    ["@gameplay_ready"], [3, "SHOT"], [5, "LS", 1, 0, 2.0], [9, "SHOT"],
+]
+expect = { exit = ["timeout"], events = ["main_menu", "hub", "gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]', 'direct P2P'], log_contains = ['\[relay\] room CGN-AT1 ready', '\[lobby\] level .* started with 2 player', '\[mp\] net: host'] }
+
+[profiles.mp_relay_cgnat_client]
+description = "Client joining mp_relay_cgnat_host with CRASH_MP_RELAY_ONLY=1 (100% relayed, zero direct P2P)"
+test = false
+timeout = 60
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+skip_intros = true
+env = { CRASH_MP_NAME = "FRIEND", CRASH_MP_RELAY = "127.0.0.1:47820", CRASH_MP_RELAY_ONLY = "1", CRASH_MP_CODE = "CGNAT1", CRASH_MP_NAT = "0", CRASH_MP_TRACE = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "960,0,960,540" }
+input = [
+    ["@main_menu"], [2, "DOWN"], [2.5, "DOWN"], [3.2, "A"], [4.5, "DOWN"], [5.0, "A"], [6.0, "DOWN"], [6.5, "A"], [9, "SHOT"], [11, "START"], [14, "SHOT"],
+    ["@gameplay_ready"], [3, "SHOT"], [5, "LS", -1, 0, 2.0], [9, "SHOT"],
+]
+expect = { exit = ["timeout"], events = ["main_menu", "gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]', 'direct P2P'], log_contains = ['\[relay\] joined room CGN-AT1', '\[lobby\] joined', '\[mp\] menu: following the host', '\[mp\] net: client'] }
+
+[profiles.mp_jack_host]
+description = "Online Titan jacking test (host): spawns Spike in front of P2 (client), watches client stun, jack (B), walk, attack (X), dismount"
+test = false
+timeout = 42
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+boot = "level:L1_E1"
+skip_cinematics = true
+dev_invincible = true
+dev_lua_file = "tools/dev_lua/mp_jack.lua"
+env = { CRASH_MP = "1", CRASH_MP_ROLE = "host", CRASH_MP_PLAYERS = "2", CRASH_MP_TRACE = "1", CRASH_LIGHTBAR_TRACE = "1", CRASH_DEV_ONE_HIT_TITANS = "1", CRASH_DEV_NO_AI = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "0,0,960,540" }
+input = [["@gameplay_ready"], [7, "SHOT"], [11, "SHOT"], [15, "SHOT"], [19, "SHOT"], [24, "SHOT"]]
+expect = { exit = ["timeout"], events = ["gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['controller 1 \(player 2\): titan Spike', 'Spikes jacked 1/', 'controller 1 \(player 2\): on foot'] }
+
+[profiles.mp_jack_client]
+description = "Online Titan jacking test (client = P2 on host): walks up to Spike, stuns (X), jacks (B), walks forward riding Spike, punches (X), dismounts (B)"
+test = false
+timeout = 42
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+boot = "level:L1_E1"
+skip_cinematics = true
+dev_invincible = true
+dev_lua_file = "tools/dev_lua/mp_jack.lua"
+env = { CRASH_MP = "1", CRASH_MP_ROLE = "client", CRASH_MP_SLOT = "1", CRASH_MP_PLAYERS = "2", CRASH_MP_SUPPRESS = "none", CRASH_MP_STREAM = "union", CRASH_MP_TRACE = "1", CRASH_LIGHTBAR_TRACE = "1", CRASH_DEV_ONE_HIT_TITANS = "1", CRASH_DEV_NO_AI = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "960,0,960,540" }
+input = [
+    ["@gameplay_ready"],
+    [7.0, "SHOT"],
+    [7.5, "X"], [8.0, "X"], [8.5, "X"],
+    [9.4, "B"], [9.9, "B"], [10.4, "B"],
+    [11.5, "SHOT"],
+    [12.0, "LS", 0, 1, 3.0],
+    [15.0, "SHOT"],
+    [15.5, "X"], [16.2, "X"],
+    [18.0, "B"],
+    [19.0, "SHOT"],
+    [24.0, "SHOT"],
+]
+expect = { exit = ["timeout"], events = ["gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['local player jacked titan', 'local player dismounted titan'] }
+
+[profiles.mp_jack_rev_host]
+description = "Reverse online Titan jacking test (host rides Spike): host stuns Spike (X), jacks (B), walks, attacks (X), dismounts (B); client sees host riding Spike"
+test = false
+timeout = 42
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+boot = "level:L1_E1"
+skip_cinematics = true
+dev_invincible = true
+dev_lua_file = "tools/dev_lua/mp_jack_rev.lua"
+env = { CRASH_MP = "1", CRASH_MP_ROLE = "host", CRASH_MP_PLAYERS = "2", CRASH_MP_TRACE = "1", CRASH_LIGHTBAR_TRACE = "1", CRASH_DEV_ONE_HIT_TITANS = "1", CRASH_DEV_NO_AI = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "0,0,960,540" }
+input = [
+    ["@gameplay_ready"],
+    [7.0, "SHOT"],
+    [7.5, "X"], [8.0, "X"], [8.5, "X"],
+    [9.4, "B"], [9.9, "B"], [10.4, "B"],
+    [11.5, "SHOT"],
+    [12.0, "LS", 0, 1, 3.0],
+    [15.0, "SHOT"],
+    [15.5, "X"], [16.2, "X"],
+    [18.0, "B"],
+    [19.0, "SHOT"],
+    [24.0, "SHOT"],
+]
+expect = { exit = ["timeout"], events = ["gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['local player jacked titan', 'local player dismounted titan'] }
+
+[profiles.mp_jack_rev_client]
+description = "Reverse online Titan jacking test (client watches host ride Spike): verifies host jack START/END + stun sync in host->client direction"
+test = false
+timeout = 42
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+boot = "level:L1_E1"
+skip_cinematics = true
+dev_invincible = true
+dev_lua_file = "tools/dev_lua/mp_jack_rev.lua"
+env = { CRASH_MP = "1", CRASH_MP_ROLE = "client", CRASH_MP_SLOT = "1", CRASH_MP_PLAYERS = "2", CRASH_MP_SUPPRESS = "none", CRASH_MP_STREAM = "union", CRASH_MP_TRACE = "1", CRASH_LIGHTBAR_TRACE = "1", CRASH_DEV_ONE_HIT_TITANS = "1", CRASH_DEV_NO_AI = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "960,0,960,540" }
+input = [["@gameplay_ready"], [7, "SHOT"], [11, "SHOT"], [15, "SHOT"], [19, "SHOT"], [24, "SHOT"]]
+expect = { exit = ["timeout"], events = ["gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['controller 1 \(player 2\): titan Spike', 'Spikes jacked 1/', 'controller 1 \(player 2\): on foot'] }
+
+[profiles.mp_relay_ui]
+description = "In-game MULTIPLAYER > RELAY server UI: opens MULTIPLAYER, navigates to RELAY, types a relay hostname, saves to settings.toml, verifies display"
+test = false
+timeout = 32
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+skip_intros = true
+env = { CRASH_MP_NAME = "HOST", CRASH_MP_NAT = "0", CRASH_SCREENSHOT_OVERLAY = "1" }
+input = [
+    ["@main_menu"], [2.0, "DOWN"], [2.5, "DOWN"], [3.2, "A"],
+    [4.5, "SHOT"],
+    [5.0, "DOWN"], [5.4, "DOWN"], [5.8, "DOWN"], [6.2, "SHOT"],
+    [6.6, "A"], [7.2, "SHOT"],
+    [7.8, "KEY_R"], [8.1, "KEY_E"], [8.4, "KEY_L"], [8.7, "KEY_A"], [9.0, "KEY_Y"],
+    [9.6, "SHOT"],
+    [10.2, "KEY_ENTER"],
+    [11.2, "SHOT"],
+]
+expect = { exit = ["timeout"], events = ["main_menu"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['\[mp\] menu: relay server relay \(saved\)', '\[settings\] saved'] }
+
+[profiles.mp_relay3_host]
+description = "3-player online co-op via 6-letter relay room code (TR1-03P): Host creates room, waits for 2 friends, launches Episode 2 with 3 players"
+test = false
+timeout = 72
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+skip_intros = true
+env = { CRASH_MP_NAME = "HOST", CRASH_MP_RELAY = "127.0.0.1:47820", CRASH_MP_ROOM = "TR103P", CRASH_MP_NAT = "0", CRASH_MP_TRACE = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "0,0,640,540" }
+input = [
+    ["@main_menu"], [2, "DOWN"], [2.5, "DOWN"], [3.2, "A"], [4.5, "A"], [5.5, "DOWN"], [6.0, "A"],
+    ["@save_slots"], [1.2, "A"],
+    ["@load_complete"], [1.0, "A"],
+    ["@hub"], [2, "SHOT"], [18, "SHOT"], [20, "A"],
+    ["@gameplay_ready"], [3, "SHOT"], [5, "LS", 1, 0, 2.0], [9, "SHOT"],
+]
+expect = { exit = ["timeout"], events = ["main_menu", "hub", "gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['\[relay\] room TR1-03P ready', '\[lobby\] level .* started with 3 player', '\[mp\] net: host, player 1 of 3'] }
+
+[profiles.mp_relay3_c1]
+description = "3-player relay test Client 1 (P2): joins TR1-03P via 6-letter room code and enters Episode 2"
+test = false
+timeout = 72
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+skip_intros = true
+env = { CRASH_MP_NAME = "PLAYER2", CRASH_MP_RELAY = "127.0.0.1:47820", CRASH_MP_CODE = "TR103P", CRASH_MP_NAT = "0", CRASH_MP_TRACE = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "640,0,640,540" }
+input = [
+    ["@main_menu"], [2, "DOWN"], [2.5, "DOWN"], [3.2, "A"], [4.5, "DOWN"], [5.0, "A"], [6.0, "DOWN"], [6.5, "A"], [9, "SHOT"], [11, "START"], [16, "SHOT"],
+    ["@gameplay_ready"], [3, "SHOT"], [5, "LS", -1, 0, 2.0], [9, "SHOT"],
+]
+expect = { exit = ["timeout"], events = ["main_menu", "gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['\[relay\] joined room TR1-03P', '\[lobby\] joined', '\[mp\] menu: following the host', '\[mp\] net: level up as client, player [23] of 3'] }
+
+[profiles.mp_relay3_c2]
+description = "3-player relay test Client 2 (P3): joins TR1-03P via 6-letter room code and enters Episode 2"
+test = false
+timeout = 72
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+skip_intros = true
+env = { CRASH_MP_NAME = "PLAYER3", CRASH_MP_RELAY = "127.0.0.1:47820", CRASH_MP_CODE = "TR103P", CRASH_MP_NAT = "0", CRASH_MP_TRACE = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "1280,0,640,540" }
+input = [
+    ["@main_menu"], [2, "DOWN"], [2.5, "DOWN"], [3.2, "A"], [4.5, "DOWN"], [5.0, "A"], [6.0, "DOWN"], [6.5, "A"], [9, "SHOT"], [11, "START"], [16, "SHOT"],
+    ["@gameplay_ready"], [3, "SHOT"], [5, "LS", 0, 1, 2.0], [9, "SHOT"],
+]
+expect = { exit = ["timeout"], events = ["main_menu", "gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['\[relay\] joined room TR1-03P', '\[lobby\] joined', '\[mp\] menu: following the host', '\[mp\] net: level up as client, player [23] of 3'] }
+
+[profiles.mp_boss_host]
+description = "Late-game final boss episode online (L5_E3, Episode 20 Cortex boss): Host with 2 players, skips opening cutscene, fights and walks cleanly"
+test = false
+timeout = 42
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+boot = "level:L5_E3"
+skip_cinematics = true
+dev_invincible = true
+env = { CRASH_MP = "1", CRASH_MP_ROLE = "host", CRASH_MP_PLAYERS = "2", CRASH_MP_TRACE = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "0,0,960,540" }
+input = [["@gameplay_ready"], [2, "SHOT"], [4, "LS", 0, 1, 2.0], [7, "X"], [7.5, "X"], [8, "SHOT"], [12, "SHOT"]]
+expect = { exit = ["timeout"], events = ["gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['SkipToLevel, StartLevel 19 L5_E3', '\[mp\] net: level up as host'] }
+
+[profiles.mp_boss_client]
+description = "Late-game final boss episode online (L5_E3, Episode 20 Cortex boss): Client synced with host, independent camera, walks and attacks"
+test = false
+timeout = 42
+fps_limit = 60
+audio = false
+userdata_mode = "copy"
+boot = "level:L5_E3"
+skip_cinematics = true
+dev_invincible = true
+env = { CRASH_MP = "1", CRASH_MP_ROLE = "client", CRASH_MP_SLOT = "1", CRASH_MP_PLAYERS = "2", CRASH_MP_SUPPRESS = "none", CRASH_MP_STREAM = "union", CRASH_MP_TRACE = "1", CRASH_SCREENSHOT_OVERLAY = "1", CRASH_RESTART_WINDOW = "960,0,960,540" }
+input = [["@gameplay_ready"], [2, "SHOT"], [4, "LS", 1, 0, 2.0], [7, "X"], [7.5, "X"], [8, "SHOT"], [12, "SHOT"]]
+expect = { exit = ["timeout"], events = ["gameplay_ready"], log_absent = ['\[fatal\]', '\[crash\]'], log_contains = ['SkipToLevel, StartLevel 19 L5_E3', '\[mp\] net: level up as client'] }

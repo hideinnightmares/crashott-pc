@@ -256,9 +256,14 @@ static thread_local bool t_resetStun = false;
 extern "C" PPC_FUNC(__imp__sub_8211FD78);
 PPC_FUNC(sub_8211FD78)
 {
+    uint32_t beh = ctx.r3.u32;
+    double delta = ctx.f1.f64;
+    uint32_t stateBefore = beh ? LoadBE32(beh + 1116) : 0;
     if (dev::OneHitTitans() && ctx.f1.f64 < 0.0 && !t_resetStun)
         ctx.f1.f64 = -1.0e9;
     __imp__sub_8211FD78(ctx, base);
+    uint32_t stateAfter = beh ? LoadBE32(beh + 1116) : 0;
+    mp::StaminaChanged(beh, delta, stateBefore, stateAfter);
 }
 
 extern "C" PPC_FUNC(__imp__sub_82120880);

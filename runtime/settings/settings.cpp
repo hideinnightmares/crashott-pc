@@ -466,6 +466,11 @@ namespace settings
                         values.mpName += char(std::toupper(uint8_t(c)));
                 ok = values.mpName.size() == value.size();
             }
+            else if (name == "multiplayer.relay")
+            {
+                values.mpRelay = Trim(value);
+                ok = values.mpRelay.size() < 128;
+            }
             else if (name == "launcher.view")
             {
                 ok = lower == "simple" || lower == "advanced";
@@ -553,7 +558,8 @@ namespace settings
                 << "console = " << (v.devConsole ? "true" : "false") << "   # console de desenvolvedor (tecla antes do 1 ou F10; guia, \"Console de desenvolvedor\"), vale na hora\n"
                 << "hulk_skin = " << (v.hulkSkin ? "true" : "false") << "   # a skin Crash_Hulk (nao usada no jogo original) no menu de skins; o console liga com \"unlock skin hulk\"\n";
             out << "\n[multiplayer]\n"
-                << "name = \"" << v.mpName << "\"   # o nome do jogador online (A-Z 0-9, ate 12 letras), digitado na tela MULTIPLAYER; vazio: CRASH_MP_NAME ou o usuario do sistema\n";
+                << "name = \"" << v.mpName << "\"   # o nome do jogador online (A-Z 0-9, ate 12 letras), digitado na tela MULTIPLAYER; vazio: CRASH_MP_NAME ou o usuario do sistema\n"
+                << "relay = \"" << v.mpRelay << "\"   # servidor relay/rendezvous UDP (host:porta) para codigos de sala de 6 letras sem abrir portas (CRASH_MP_RELAY sobrescreve)\n";
             out << "\n[launcher]\n"
                 << "view = \"" << (v.launcherAdvanced ? "advanced" : "simple") << "\"   # simple (as opcoes principais) | advanced (todas as abas): a ultima vista do CrashLauncher\n"
                 << "skip = " << (v.launcherSkip ? "true" : "false") << "   # Android: o app abre direto o jogo, sem o launcher (segure o icone > Launcher para voltar)\n";
