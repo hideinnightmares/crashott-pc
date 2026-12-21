@@ -1,0 +1,10 @@
+services:
+  crash-relay:
+    build: .
+    container_name: crashrecomp-relay
+    restart: unless-stopped
+    ports:
+      - "47820:47820/udp"
+    environment:
+      RELAY_BIND: "0.0.0.0"
+      RELAY_PORT: "47820"

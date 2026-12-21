@@ -1,0 +1,17 @@
+[Unit]
+Description=CrashRecomp Direct Online UDP Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/crash_relay --bind 0.0.0.0 --port 47820
+Restart=always
+RestartSec=2
+User=nobody
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

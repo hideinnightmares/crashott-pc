@@ -1,0 +1,30 @@
+# Fly.io UDP relay deployment for CrashRecomp.
+#
+# Quick deploy (from server/ directory):
+#   fly apps create crashrecomp-relay        # pick your own unique app name
+#   fly ips allocate-v4 --shared=false       # UDP requires a dedicated IPv4 on Fly.io
+#   fly deploy
+#
+# Then point CrashRecomp to: <your-app-name>.fly.dev:47820
+
+app = "crashrecomp-relay"
+primary_region = "gru"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  # Fly.io requires UDP listeners to bind to fly-global-services for return routing.
+  RELAY_BIND = "fly-global-services"
+  RELAY_PORT = "47820"
+
+[[services]]
+  protocol = "udp"
+  internal_port = 47820
+
+  [[services.ports]]
+    port = 47820
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

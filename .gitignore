@@ -81,3 +81,6 @@ image.bin
 # Release assets (tools/make_release.py)
 /release/
 *.log
+
+# Direct online relay server build artifacts
+/server/target/
