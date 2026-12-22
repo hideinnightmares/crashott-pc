@@ -13,6 +13,7 @@
 #include "../diagnostics.h"
 #include "../dev/dev_tools.h"
 #include "../gpu/overlay.h"
+#include "../gpu/window.h"
 #include "../kernel/input.h"
 #include "../kernel/kernel.h"
 #include "../kernel/memory.h"
@@ -32,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -2091,11 +2093,184 @@ namespace mp::menu
         return g_holdingWorld.load(std::memory_order_relaxed);
     }
 
-    void Draw(uint32_t width, uint32_t height)
-    {
-        g_drawing = true;
-        if (!Update() || !width || !height)
-            return;
+        // Compact in-game online HUD (F3 toggle) + join/leave toast notifications.
+        // Runs on the render thread from Draw(), only while in a Hosting/Joined session.
+        void DrawOnlineHud(uint32_t width, uint32_t height)
+        {
+            static bool s_hudVisible = true;
+            static bool s_f3WasDown = false;
+            static bool s_rosterInit = false;
+            static std::map<uint32_t, std::string> s_prevRoster;
+            static uint64_t s_lastRosterCheck = 0;
+            static uint64_t s_lastHudRender = 0;
+            static art::Canvas s_hudCanvas;
+            static std::vector<uint32_t> s_hudPixels;
+            static int s_hudW = 0, s_hudH = 0;
+            static uint64_t s_hudVersion = 0;
+            static uint32_t s_hudWinW = 0, s_hudWinH = 0;
+
+            lobby::State state = lobby::GetState();
+            bool active = state == lobby::State::Hosting || state == lobby::State::Joined;
+            if (!active)
+            {
+                s_rosterInit = false;
+                s_prevRoster.clear();
+                s_f3WasDown = false;
+                return;
+            }
+
+            uint64_t now = plat::TickCountMs();
+            auto toUpperAscii = [](const std::string& in) {
+                std::string out;
+                out.reserve(in.size());
+                for (unsigned char c : in)
+                {
+                    if (c >= 'a' && c <= 'z')
+                        out.push_back(char(c - 'a' + 'A'));
+                    else if (c >= 32 && c < 127)
+                        out.push_back(char(c));
+                }
+                return out.empty() ? std::string("PLAYER") : out;
+            };
+
+            // Detect player joins / disconnects every 250 ms and show a brief overlay notice.
+            if (now - s_lastRosterCheck >= 250)
+            {
+                s_lastRosterCheck = now;
+                std::vector<lobby::Player> players = lobby::Players();
+                std::map<uint32_t, std::string> current;
+                for (const lobby::Player& p : players)
+                    current[p.slot] = p.name;
+                if (!s_rosterInit)
+                {
+                    if (!current.empty())
+                    {
+                        s_prevRoster = std::move(current);
+                        s_rosterInit = true;
+                    }
+                }
+                else
+                {
+                    for (const auto& [slot, name] : current)
+                        if (!s_prevRoster.count(slot))
+                            gpu::overlay::Notice(toUpperAscii(name) + " JOINED");
+                    for (const auto& [slot, name] : s_prevRoster)
+                        if (!current.count(slot))
+                            gpu::overlay::Notice(toUpperAscii(name) + " LEFT");
+                    s_prevRoster = std::move(current);
+                }
+            }
+
+            // F3 toggles the compact in-game ping HUD (ignored while typing inside the lobby UI).
+            bool f3Down = !g_open && gpu::window::IsFocused() && input::pc::KeyHeld(VK_F3);
+            if (f3Down && !s_f3WasDown)
+            {
+                s_hudVisible = !s_hudVisible;
+                s_lastHudRender = 0;
+                gpu::overlay::Notice(s_hudVisible ? "ONLINE HUD ON" : "ONLINE HUD OFF");
+            }
+            s_f3WasDown = f3Down;
+
+            if (!s_hudVisible || g_open || !mp::InLevel() || !width || !height || !art::Ready(0))
+                return;
+
+            // Re-rasterize at most every 400 ms (or when window dimensions change).
+            if (!s_hudPixels.empty() && width == s_hudWinW && height == s_hudWinH && now - s_lastHudRender < 400)
+            {
+                int margin = std::max(8, int(std::lround(12.0f * float(height) / 720.0f)));
+                int x = std::max(0, int(width) - s_hudW - margin);
+                gpu::overlay::DrawBitmap(width, height, s_hudPixels.data(), s_hudW, s_hudH, x, margin, s_hudVersion,
+                                         gpu::overlay::BITMAP_MP_HUD);
+                return;
+            }
+
+            std::vector<lobby::Player> players = lobby::Players();
+            if (players.empty())
+                return;
+
+            float s = std::clamp(float(height) / 720.0f, 0.75f, 3.0f);
+            int padX = int(std::lround(10.0f * s));
+            int padY = int(std::lround(8.0f * s));
+            float headerCell = 18.0f * s;
+            float rowCell = 17.0f * s;
+            float rowPitch = 21.0f * s;
+            int hudW = int(std::lround(230.0f * s));
+            int hudH = padY * 2 + int(std::lround(headerCell + 6.0f * s + float(players.size()) * rowPitch));
+
+            s_hudCanvas.Reset(hudW, hudH);
+            s_hudCanvas.FillGradient(0, 0, hudW, hudH, { 14, 11, 8, 178 }, { 8, 6, 4, 198 });
+            // Subtle 1-2 px border around the pill.
+            int bw = std::max(1, int(std::lround(1.5f * s)));
+            Color border{ 236, 200, 120, 150 };
+            s_hudCanvas.Fill(0, 0, hudW, bw, border);
+            s_hudCanvas.Fill(0, hudH - bw, hudW, hudH, border);
+            s_hudCanvas.Fill(0, 0, bw, hudH, border);
+            s_hudCanvas.Fill(hudW - bw, 0, hudW, hudH, border);
+
+            TextStyle hdrStyle{ { 255, 224, 130, 255 }, { 30, 16, 4, 240 }, 1.0f };
+            TextStyle dimStyle{ { 200, 190, 170, 210 }, { 20, 12, 4, 220 }, 1.0f };
+            TextStyle nameStyle{ { 248, 244, 232, 255 }, { 24, 14, 4, 240 }, 1.0f };
+            TextStyle meStyle{ { 130, 240, 255, 255 }, { 12, 34, 44, 240 }, 1.0f };
+            TextStyle goodPing{ { 120, 240, 130, 255 }, { 14, 34, 14, 240 }, 1.0f };
+            TextStyle midPing{ { 255, 210, 90, 255 }, { 38, 24, 4, 240 }, 1.0f };
+            TextStyle badPing{ { 255, 105, 95, 255 }, { 44, 10, 10, 240 }, 1.0f };
+
+            std::string code = lobby::InviteCode();
+            std::string hdr = code.empty() ? "ONLINE" : ("ONLINE  " + code);
+            float fitHdr = headerCell;
+            std::u32string hdrU32 = art::FitText(FontId::Small, art::Utf32(hdr), fitHdr, float(hudW - padX * 2) - 34.0f * s, 0.7f);
+            art::DrawGameText(s_hudCanvas, FontId::Small, hdrU32, float(padX), float(padY), fitHdr, hdrStyle);
+            std::u32string f3U32 = art::Utf32("F3");
+            float f3W = art::TextWidth(FontId::Small, f3U32, headerCell * 0.85f);
+            art::DrawGameText(s_hudCanvas, FontId::Small, f3U32, float(hudW - padX) - f3W, float(padY) + 1.5f * s, headerCell * 0.85f, dimStyle);
+
+            float y = float(padY) + headerCell + 5.0f * s;
+            int swatchSz = std::max(6, int(std::lround(11.0f * s)));
+            for (const lobby::Player& p : players)
+            {
+                if (p.colour < colors::Count())
+                {
+                    uint8_t rgb[3] = {};
+                    colors::Swatch(p.colour, rgb);
+                    int sy = int(std::lround(y + (rowCell - float(swatchSz)) * 0.5f));
+                    s_hudCanvas.Fill(padX, sy, padX + swatchSz, sy + swatchSz, { rgb[0], rgb[1], rgb[2], 255 });
+                }
+                std::string right = p.slot == 0 ? "HOST" : (std::to_string(p.pingMs) + " MS");
+                const TextStyle& rStyle = p.slot == 0 ? hdrStyle
+                                        : p.pingMs < 80 ? goodPing
+                                        : p.pingMs < 150 ? midPing
+                                        : badPing;
+                std::u32string rightU32 = art::Utf32(right);
+                float rightW = art::TextWidth(FontId::Small, rightU32, rowCell);
+                float nameX = float(padX + swatchSz) + 6.0f * s;
+                float nameMax = std::max(24.0f, float(hudW - padX) - rightW - nameX - 8.0f * s);
+                float fitName = rowCell;
+                std::u32string nameU32 = art::FitText(FontId::Small, art::Utf32(p.name), fitName, nameMax, 0.7f);
+                art::DrawGameText(s_hudCanvas, FontId::Small, nameU32, nameX, y, fitName, p.me ? meStyle : nameStyle);
+                art::DrawGameText(s_hudCanvas, FontId::Small, rightU32, float(hudW - padX) - rightW, y, rowCell, rStyle);
+                y += rowPitch;
+            }
+
+            s_hudCanvas.Export(s_hudPixels);
+            s_hudW = hudW;
+            s_hudH = hudH;
+            s_hudWinW = width;
+            s_hudWinH = height;
+            s_lastHudRender = now;
+            s_hudVersion++;
+
+            int margin = std::max(8, int(std::lround(12.0f * float(height) / 720.0f)));
+            int x = std::max(0, int(width) - s_hudW - margin);
+            gpu::overlay::DrawBitmap(width, height, s_hudPixels.data(), s_hudW, s_hudH, x, margin, s_hudVersion,
+                                     gpu::overlay::BITMAP_MP_HUD);
+        }
+
+        void Draw(uint32_t width, uint32_t height)
+        {
+            g_drawing = true;
+            DrawOnlineHud(width, height);
+            if (!Update() || !width || !height)
+                return;
         Render(int(width), int(height));
         uint64_t now = plat::TickCountMs();
         float t = 1.0f;

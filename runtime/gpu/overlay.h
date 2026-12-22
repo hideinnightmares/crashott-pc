@@ -65,6 +65,7 @@ namespace gpu::overlay
     // popup and hint) has its own upload buffer.
     enum BitmapChannel { BITMAP_SUBTITLES, BITMAP_SETTINGS, BITMAP_SAVE_SCREENS, BITMAP_SKIP_PROMPT, BITMAP_CHALLENGES, BITMAP_CONSOLE,
                          BITMAP_TOUCH_STICK, BITMAP_TOUCH_KNOB, BITMAP_TOUCH_BUTTONS, BITMAP_TOUCH_TOP, BITMAP_MULTIPLAYER,
+                         BITMAP_MP_HUD,
                          BITMAP_CHEATS,
                          BITMAP_ACHIEVEMENTS, BITMAP_ACHIEVEMENT_POPUP, BITMAP_ACHIEVEMENT_HINT,
                          BITMAP_CHANNELS };
