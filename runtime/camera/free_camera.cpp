@@ -33,6 +33,7 @@
 #include "../kernel/pc_input.h"
 #include "../kernel/memory.h"
 #include "../settings/settings.h"
+#include "../online/mp.h"
 #include "../platform/platform.h"
 
 #include <algorithm>
@@ -606,6 +607,14 @@ PPC_FUNC(sub_820E96F0)
     uint32_t actor = LoadBE32(self + 28);
     if (!ValidGuest(input) || !*g_memory.Translate(input + 36) || !ValidGuest(actor))
         return;
+    // Online multiplayer: only ever follow local player 1 (or its jacked titan) so jumping as P1
+    // cannot switch free camera onto a grounded remote Crash.
+    if (mp::Online())
+    {
+        uint32_t local = mp::LocalPlayerActor();
+        if (local && actor != local)
+            return;
+    }
     // Keep the actor followed while its ground behaviour runs (co-op: the first one); switch when
     // another controller-driven actor runs and the current one stopped (jacking a titan).
     if (actor != g.player && g.player && PlayerValid() && g.tick - g.playerSeenTick <= 1)

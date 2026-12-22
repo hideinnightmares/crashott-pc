@@ -131,7 +131,8 @@ namespace mp
     // it replaces whatever is there).
     // `pad` is a 12-byte XINPUT_GAMEPAD (kernel/xinput_types.h; the name clashes with <xinput.h>).
     void LocalPad(void* pad, bool poll);
-    bool RemotePad(uint32_t user, void* pad);
+    bool RemotePad(uint32_t user, void* pad, bool poll = true);
+    uint32_t LocalPlayerActor();
     // CDamageableBehaviour::AdjustHitpoints (dev/dev_cheats.cpp's hook; `damager` = r5, the attacking
     // actor or 0): learns each actor's damageable behaviour (the records carry its hitpoints) and returns
     // the delta to apply. A hit counts where the attacker plays: a client's own player's hits on an actor

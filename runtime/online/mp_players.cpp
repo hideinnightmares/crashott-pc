@@ -851,7 +851,7 @@ namespace mp
     void CinematicDone()
     {
         if (Managed())
-            g_gatherAt = NowMs() + 500;  // after the game's own placing of players 1 and 2
+            g_gatherAt = NowMs() + 200;  // right after the game's own placing of players 1 and 2
     }
 
     // After a cutscene the game puts players 1 and 2 where the level goes on; players 3-8 stayed where

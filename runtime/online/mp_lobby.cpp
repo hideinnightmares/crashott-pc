@@ -500,6 +500,21 @@ namespace mp::lobby
                     if (waiting != m.waiting && waiting)
                         Log("[lobby] %s waits at the cutscene %u", m.name.c_str(), waiting);
                     m.waiting = waiting;
+                    // If this ping completes an active cutscene/load barrier, push ROSTER immediately
+                    // from the I/O thread instead of waiting for Host's next game frame.
+                    if (s.waitId && waiting == s.waitId && s.go != s.waitId)
+                    {
+                        bool allReady = true;
+                        for (uint32_t k = 1; k < MAX_PLAYERS; ++k)
+                            if (s.members[k].used && now - s.members[k].seenAt < MEMBER_QUIET_MS && s.members[k].waiting != s.waitId)
+                                allReady = false;
+                        if (allReady)
+                        {
+                            s.go = s.waitId;
+                            SendRoster(s);
+                            SendRoster(s);
+                        }
+                    }
                 }
                 Writer w(PONG, s.sessionId);
                 w.Put32(token);
@@ -1242,7 +1257,12 @@ namespace mp::lobby
         g_s.startLevel = levelIndex;
         g_s.startId++;
         g_s.go = 0;
+        g_s.waitId = 0;
+        g_s.releasedId = 0;
+        for (uint32_t slot = 1; slot < MAX_PLAYERS; ++slot)
+            g_s.members[slot].waiting = 0;
         Log("[lobby] level %d started with %u player(s)", levelIndex, Count(g_s));
+        SendRoster(g_s);
         SendRoster(g_s);
     }
 
@@ -1276,6 +1296,7 @@ namespace mp::lobby
             return;
         g_s.skipId++;
         g_s.skipNode = node;
+        SendRoster(g_s);
         SendRoster(g_s);
     }
 
@@ -1325,8 +1346,11 @@ namespace mp::lobby
         s.releasedId = id, s.waitId = 0;
         if (host)
         {
+            bool alreadySent = s.go == id;
             s.go = id;
             SendRoster(s);
+            if (!alreadySent)
+                SendRoster(s);
         }
         else
             SendPing(s, now);

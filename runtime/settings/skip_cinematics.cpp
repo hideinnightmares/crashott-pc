@@ -173,7 +173,7 @@ namespace cutscenes
 
     bool CutscenePlaying()
     {
-        return CurrentKind(plat::TickCountMs()) == Kind::Cutscene;
+        return CurrentKind(plat::TickCountMs()) == Kind::Cutscene || CutsceneNode(g_frontendNode.load());
     }
 
     void NoteMovie(int index)
@@ -329,6 +329,11 @@ PPC_FUNC(sub_821B92E8)
 {
     uint32_t action = ctx.r3.u32;
     uint32_t from = LoadBE32(action + ACTION_STATE), to = ctx.r4.u32;
+    uint32_t node = g_frontendNode.load();
+    // Hold State 2 -> State 3 (actual camera/XMA2 audio playback start) until all peers finish
+    // async State 2 streaming, so cutscene visuals and audio start in lockstep.
+    if (from == 2 && to == STATE_PLAYING && CutsceneNode(node) && mp::lobby::HoldAtCutscene(0x10000u + node, false))
+        return;
     __imp__sub_821B92E8(ctx, base);
     // SetState goes on through states 0 and 4 by itself (they pick the next one): the final state.
     uint32_t now = LoadBE32(action + ACTION_STATE);
@@ -351,7 +356,20 @@ PPC_FUNC(sub_821BA100)
     uint32_t action = ctx.r3.u32;
     uint32_t node = g_frontendNode.load();
     bool cutsceneNode = CutsceneNode(node);
-    if (LoadBE32(action + ACTION_STATE) == STATE_PLAYING && cutsceneNode)
+    uint32_t state = LoadBE32(action + ACTION_STATE);
+    // Apply a host cutscene skip even while the client is still fading/streaming in State 1 or 2.
+    if (cutsceneNode && state >= 1 && state < STATE_PLAYING && mp::lobby::TakeCutsceneSkip(node))
+    {
+        boot::Event("cinematic_skipped", "by the host");
+        subtitles::EndCutscenes();
+        PPCContext call = ctx;
+        call.r3.u64 = action;
+        call.r4.u64 = STATE_END;
+        sub_821B92E8(call, base);
+        __imp__sub_821BA100(ctx, base);
+        return;
+    }
+    if (state == STATE_PLAYING && cutsceneNode)
     {
         g_action = action;
         g_actionSeen = plat::TickCountMs();

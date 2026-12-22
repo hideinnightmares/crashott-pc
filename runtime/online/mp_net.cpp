@@ -36,6 +36,7 @@
 #include "mp_colors.h"
 #include "mp_eos.h"
 #include "mp_lobby.h"
+#include "mp_menu.h"
 #include "mp_nat.h"
 #include "mp_relay.h"
 #include "../diagnostics.h"
@@ -94,6 +95,7 @@ PPC_EXTERN_FUNC(sub_82090268);             // CActor: sends a message to its beh
 PPC_EXTERN_FUNC(sub_820972D0);             // CActionTeleport::CActionTeleport(msg, const Vector*, flags)
 PPC_EXTERN_FUNC(sub_82097348);             // its destructor
 PPC_EXTERN_FUNC(sub_82145358);             // CPhysicsBehaviour: the teleport message (type 40) handler
+PPC_EXTERN_FUNC(sub_82145238);             // CPhysicsBehaviour: type-25 subtype-3 collision-swept soft nudge
 PPC_EXTERN_FUNC(sub_821B2950);             // CCameraManager: removes a camera interest (id, actor, behaviour)
 PPC_EXTERN_FUNC(sub_8222C2D8);             // character drawable (+348): sets its base palette
 
@@ -118,8 +120,11 @@ namespace
     enum JackAction : uint32_t { JACK_START = 1, JACK_END = 2, JACK_STUN = 3 };
     constexpr uint32_t JACKING_VTABLE = 0x820123B4;
     constexpr uint32_t BEHAVIOURS_CACHE_OWNER = 0x82482650, BEHAVIOURS_CACHE_COUNT = 0x8248264C, BEHAVIOURS_CACHE = 0x82482508;
-    // magic, slot, sequence, the pad, camera forward (x, z), the player's position (x, y, z), in play
+    // magic, slot, sequence, the pad, camera forward (x, z), the player's position (x, y, z), flags
     constexpr size_t PAD_PACKET = 12 + 12 + 8 + 12 + 4;
+    // V2 backwards-compatible tail (+32 B): u32 sendMs, u8 logCount, u8 vflags (bit 0 = airborne),
+    // u16 logHead, and 4 newest button transitions {u16 msAgo, u16 wButtons, u8 lt, u8 rt}.
+    constexpr size_t PAD_PACKET_V2 = PAD_PACKET + 32;
     constexpr uint32_t GAME_DATABASE = 0x824A76A4;  // CGameDatabase: players at +16 / +20
     constexpr uint32_t CRASH_TABLE = 0x8249D778;    // Crash* [2], by player index
     constexpr size_t RECORD = 64;
@@ -212,6 +217,7 @@ namespace
         {
             sockaddr_in from;
             std::vector<uint8_t> data;
+            uint64_t at = 0;  // IoLoop arrival timestamp (NowMs)
         };
         std::mutex queueMutex;
         std::deque<Packet> queue;
@@ -248,6 +254,25 @@ namespace
         bool remoteIdleSteer[mp::MAX_PLAYERS]{};      // by slot: hysteresis latch for idle Steer catch-up
         bool remoteInPlay[mp::MAX_PLAYERS]{};
         bool remoteRiding[mp::MAX_PLAYERS]{};
+        bool remoteAirborne[mp::MAX_PLAYERS]{};
+        uint64_t remoteGroundedSince[mp::MAX_PLAYERS]{};
+        uint32_t remoteSendMs[mp::MAX_PLAYERS]{};
+        bool haveRemoteSendMs[mp::MAX_PLAYERS]{};
+        // Edge-preserving per-slot button queue so quick jump taps and double-jump release edges
+        // are never swallowed when multiple pad packets arrive in a single receiver tick.
+        struct BtnEvent
+        {
+            uint16_t buttons = 0;
+            uint8_t lt = 0, rt = 0;
+            uint32_t senderMs = 0;
+        };
+        std::deque<BtnEvent> remoteBtnQueue[mp::MAX_PLAYERS];
+        uint16_t remoteBtnSerial[mp::MAX_PLAYERS]{};
+        bool haveBtnSerial[mp::MAX_PLAYERS]{};
+        BtnEvent remoteBtnShown[mp::MAX_PLAYERS]{};
+        uint64_t remoteBtnShownAt[mp::MAX_PLAYERS]{};
+        uint64_t remoteBtnConsumedEpoch[mp::MAX_PLAYERS]{};
+        uint64_t pollEpoch = 0;
         uint64_t remoteNotRidingSince[mp::MAX_PLAYERS]{};
         uint64_t remotePosAt[mp::MAX_PLAYERS]{};
         // the game thread's view of player 1 for the input reads (LocalPad, Leash): where it is, in play,
@@ -264,6 +289,20 @@ namespace
         float lastSentForward[2]{};
         float lastSentPos[3]{};
         uint64_t lastPadSend = 0, sentPadSequence = 0;
+        // Sender-side ring of the 8 newest button/trigger transitions (newest 4 carried in every V2 packet).
+        struct SentBtnChange
+        {
+            uint16_t serial = 0;
+            uint32_t ms = 0;
+            uint16_t buttons = 0;
+            uint8_t lt = 0, rt = 0;
+        };
+        SentBtnChange sentBtnRing[8]{};
+        uint32_t sentBtnCount = 0;
+        uint16_t sentBtnSerial = 0;
+        int padBurstLeft = 0;
+        uint64_t lastCorrectAt = 0;
+        uint64_t nudges = 0;
         float snap = 1.0f;  // a remote player's position error corrected through the physics
         uint32_t lookDone[mp::MAX_PLAYERS] = {};  // the players' drawables whose colour was set (by local index)
         uint64_t lastSnap[mp::MAX_PLAYERS] = {};  // client: last correction of each player (by local index)
@@ -406,7 +445,7 @@ namespace
                     std::lock_guard<std::mutex> lock(n->queueMutex);
                     if (n->queue.size() >= 4096)
                         n->queue.pop_front();
-                    n->queue.push_back({ from, std::vector<uint8_t>(pktData, pktData + pktSize) });
+                    n->queue.push_back({ from, std::vector<uint8_t>(pktData, pktData + pktSize), mp::NowMs() });
                 }
             }
             mp::relay::IoTick();
@@ -434,7 +473,7 @@ namespace
                     std::lock_guard<std::mutex> lock(n->queueMutex);
                     if (n->queue.size() >= 4096)
                         n->queue.pop_front();
-                    n->queue.push_back({ from, std::move(eosPayload) });
+                    n->queue.push_back({ from, std::move(eosPayload), mp::NowMs() });
                 }
             }
             mp::lobby::IoTick();
@@ -474,7 +513,7 @@ namespace
     }
 
     // A queued game packet (game thread).
-    bool PopPacket(Net& n, uint8_t* buffer, size_t capacity, int& got, sockaddr_in& from)
+    bool PopPacket(Net& n, uint8_t* buffer, size_t capacity, int& got, sockaddr_in& from, uint64_t* arrivedAt = nullptr)
     {
         std::lock_guard<std::mutex> lock(n.queueMutex);
         if (n.queue.empty())
@@ -483,6 +522,8 @@ namespace
         got = int(std::min(capacity, packet.data.size()));
         memcpy(buffer, packet.data.data(), size_t(got));
         from = packet.from;
+        if (arrivedAt)
+            *arrivedAt = packet.at ? packet.at : mp::NowMs();
         n.queue.pop_front();
         return true;
     }
@@ -783,6 +824,68 @@ namespace
         return 0;
     }
 
+    uint32_t ActivePlayerPhysics(Net& n, uint32_t index)
+    {
+        if (uint32_t titan = JackedTitanOfPlayer(n, index))
+            return FindPhysics(n, titan);
+        uint32_t crash = mp::PlayerCrash(index);
+        uint32_t phys = GuestPointer(crash) ? LoadBE32(crash + 0xDC) : 0;
+        return GuestPointer(phys) && LoadBE32(phys) == PHYSICS_VTABLE ? phys : 0;
+    }
+
+    // Mirrors CPhysicsBehaviour::IsOnGround (sub_82144C98) directly in guest memory, plus vertical velocity (+116).
+    bool PhysicsAirborne(uint32_t physics, float* outVy = nullptr)
+    {
+        if (!GuestPointer(physics) || LoadBE32(physics) != PHYSICS_VTABLE)
+        {
+            if (outVy)
+                *outVy = 0.0f;
+            return false;
+        }
+        float vy = LoadF(physics + 116);
+        if (outVy)
+            *outVy = vy;
+        uint32_t bodySlot = LoadBE32(physics + 32);
+        uint32_t body = GuestPointer(bodySlot) ? LoadBE32(bodySlot) : 0;
+        if (GuestPointer(body) && ((*g_memory.Translate(body + 272) & 0x20) == 0))
+            return false;
+        uint32_t ctrlSlot = LoadBE32(physics + 64);
+        if (GuestPointer(ctrlSlot) && LoadBE32(ctrlSlot) != 0)
+            return false;
+        return true;
+    }
+
+    // Collision-swept horizontal soft nudge via CPhysicsBehaviour type-25 subtype-3 handler (sub_82145238).
+    // Sweeps the ellipsoid (+84) without clearing the active controller (+64) or velocity (+112..120),
+    // so there is zero falling animation and zero jump-momentum loss; preserves airborne timer (+224) and +245.
+    bool SoftNudgePhysics(PPCContext& ctx, uint8_t* base, uint32_t physics, float dx, float dz)
+    {
+        if (!GuestPointer(physics) || LoadBE32(physics) != PHYSICS_VTABLE)
+            return false;
+        uint32_t actor = LoadBE32(physics + 96);
+        uint32_t ellipsoid = LoadBE32(physics + 84);
+        uint32_t stamp = LoadBE32(physics + 28);
+        if (!GuestPointer(actor) || !GuestPointer(LoadBE32(actor + 44)) || !GuestPointer(ellipsoid) || !GuestPointer(stamp))
+            return false;
+        static uint32_t msg = GuestAlloc(128);
+        if (!msg)
+            return false;
+        StoreF(msg + 68, dx);
+        StoreF(msg + 72, 0.0f);
+        StoreF(msg + 76, dz);
+        *g_memory.Translate(msg + 93) = 0;
+        uint32_t saved224 = LoadBE32(physics + 224);
+        uint8_t saved245 = *g_memory.Translate(physics + 245);
+        PPCContext call = ctx;
+        call.r3.u64 = physics;
+        call.r4.u64 = actor;
+        call.r5.u64 = msg;
+        sub_82145238(call, base);
+        StoreBE32(physics + 224, saved224);
+        *g_memory.Translate(physics + 245) = saved245;
+        return true;
+    }
+
     // The host's hitpoints for an actor it mirrors: its hits (and the deaths they bring) land here too.
     void ApplyHitpoints(PPCContext& ctx, uint8_t* base, Net& n, uint32_t actor, const Record& r, uint64_t name, bool player = false)
     {
@@ -1022,7 +1125,15 @@ namespace
             out.push_back(uint8_t(v >> (i * 8)));
     }
 
+    void Put16(std::vector<uint8_t>& out, uint16_t v)
+    {
+        out.push_back(uint8_t(v >> 8));
+        out.push_back(uint8_t(v));
+    }
+
     uint32_t Get32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
+    uint16_t Get16(const uint8_t* p) { return uint16_t((uint16_t(p[0]) << 8) | p[1]); }
+    bool SerialNewer(uint16_t a, uint16_t b) { return int16_t(a - b) > 0; }
 
     // The host sends to every client, a client to the host; `except` is a slot left out.
     void SendToPeers(Net& n, const uint8_t* data, size_t size, uint32_t except = ~0u)
@@ -1064,7 +1175,7 @@ namespace
     // client's on the host, the host's player 1 on the client.
     // A player's pad ("CMI2", its slot, sequence, the 12-byte XINPUT_GAMEPAD as its game read it). The
     // host learns the client's address from it and passes it on to the other clients.
-    void ReceivePad(Net& n, const uint8_t* buffer, int got, const sockaddr_in& from)
+    void ReceivePad(Net& n, const uint8_t* buffer, int got, const sockaddr_in& from, uint64_t arrivedAt)
     {
         if (got < 20 + int(sizeof(XINPUT_GAMEPAD)) || Get32(buffer) != INPUT_MAGIC)
             return;
@@ -1077,7 +1188,7 @@ namespace
                 return;  // not that player's machine
             if (sequence <= n.padSequence[slot] && n.padSequence[slot] - sequence < 1000)
                 return;  // late or duplicated
-            uint64_t now = mp::NowMs();
+            uint64_t now = arrivedAt ? arrivedAt : mp::NowMs();
             n.padSequence[slot] = sequence;
             uint16_t before = n.remotePad[slot].wButtons;
             memcpy(&n.remotePad[slot], buffer + 12, sizeof(XINPUT_GAMEPAD));
@@ -1086,6 +1197,11 @@ namespace
                 uint32_t bits = Get32(buffer + 12 + sizeof(XINPUT_GAMEPAD) + i * 4);
                 memcpy(&n.remoteForward[slot][i], &bits, 4);
             }
+            bool hasV2 = got >= int(PAD_PACKET_V2);
+            uint32_t sendMs = hasV2 ? Get32(buffer + PAD_PACKET) : uint32_t(now);
+            uint8_t logCount = hasV2 ? std::min<uint8_t>(buffer[PAD_PACKET + 4], 4) : 0;
+            uint8_t vflags = hasV2 ? buffer[PAD_PACKET + 5] : 0;
+            uint16_t logHead = hasV2 ? Get16(buffer + PAD_PACKET + 6) : 0;
             if (got >= int(PAD_PACKET))
             {
                 float newPos[3];
@@ -1097,9 +1213,22 @@ namespace
                 uint32_t flags = Get32(buffer + 32 + sizeof(XINPUT_GAMEPAD));
                 bool newInPlay = (flags & 1) != 0;
                 bool newRiding = (flags & 2) != 0;
+                bool newAirborne = ((flags & 4) != 0) || ((vflags & 1) != 0);
                 uint64_t prevAt = n.remotePosAt[slot];
-                uint64_t dtMs = prevAt && now > prevAt ? now - prevAt : 0;
-                if (newInPlay && n.remoteInPlay[slot] && newRiding == n.remoteRiding[slot] && dtMs >= 10 && dtMs <= 250)
+                uint64_t dtMs = 0;
+                if (hasV2 && n.haveRemoteSendMs[slot])
+                {
+                    uint32_t sDt = sendMs - n.remoteSendMs[slot];
+                    if (sDt >= 5 && sDt <= 250)
+                        dtMs = sDt;
+                }
+                else if (prevAt && now > prevAt)
+                {
+                    uint64_t aDt = now - prevAt;
+                    if (aDt >= 10 && aDt <= 250)
+                        dtMs = aDt;
+                }
+                if (newInPlay && n.remoteInPlay[slot] && newRiding == n.remoteRiding[slot] && dtMs >= 5 && dtMs <= 250)
                 {
                     float invDt = 1000.0f / float(dtMs);
                     float vx = (newPos[0] - n.remotePos[slot][0]) * invDt;
@@ -1118,10 +1247,59 @@ namespace
                 {
                     memset(n.remoteVel[slot], 0, sizeof(n.remoteVel[slot]));
                 }
+                if (!hasV2 && !(flags & 4))
+                    newAirborne = std::abs(n.remoteVel[slot][1]) > 1.5f;
+                if (newAirborne)
+                    n.remoteGroundedSince[slot] = 0;
+                else if (n.remoteAirborne[slot] || !n.remoteGroundedSince[slot])
+                    n.remoteGroundedSince[slot] = now;
+                n.remoteAirborne[slot] = newAirborne;
                 memcpy(n.remotePos[slot], newPos, sizeof(newPos));
                 n.remoteInPlay[slot] = newInPlay;
                 n.remoteRiding[slot] = newRiding;
                 n.remotePosAt[slot] = now;
+                if (hasV2)
+                {
+                    n.remoteSendMs[slot] = sendMs;
+                    n.haveRemoteSendMs[slot] = true;
+                }
+            }
+            // Edge-preserving button queue: push every distinct button/trigger transition so quick taps
+            // and double-jump release edges are never swallowed by multi-packet drains.
+            if (hasV2 && logCount > 0)
+            {
+                if (!n.haveBtnSerial[slot])
+                {
+                    n.haveBtnSerial[slot] = true;
+                    n.remoteBtnSerial[slot] = logHead;
+                    n.remoteBtnQueue[slot].clear();
+                    n.remoteBtnShown[slot] = { n.remotePad[slot].wButtons, n.remotePad[slot].bLeftTrigger, n.remotePad[slot].bRightTrigger, sendMs };
+                    n.remoteBtnShownAt[slot] = now;
+                }
+                else
+                {
+                    for (int i = int(logCount) - 1; i >= 0; --i)
+                    {
+                        uint16_t serial = uint16_t(logHead - uint16_t(i));
+                        if (!SerialNewer(serial, n.remoteBtnSerial[slot]))
+                            continue;
+                        const uint8_t* e = buffer + PAD_PACKET + 8 + i * 6;
+                        uint16_t msAgo = Get16(e);
+                        uint16_t b = Get16(e + 2);
+                        uint8_t lt = e[4], rt = e[5];
+                        n.remoteBtnQueue[slot].push_back({ b, lt, rt, sendMs - uint32_t(msAgo) });
+                        n.remoteBtnSerial[slot] = serial;
+                    }
+                }
+            }
+            else if (n.remotePad[slot].wButtons != before)
+            {
+                n.remoteBtnQueue[slot].push_back({ n.remotePad[slot].wButtons, n.remotePad[slot].bLeftTrigger, n.remotePad[slot].bRightTrigger, sendMs });
+            }
+            if (n.remoteBtnQueue[slot].size() > 8)
+            {
+                while (n.remoteBtnQueue[slot].size() > 2)
+                    n.remoteBtnQueue[slot].pop_front();
             }
             if (mp::Trace() && n.remotePad[slot].wButtons != before)
                 Log("[mp] pad in t=%llu slot %u buttons %04X", (unsigned long long)now, slot + 1,
@@ -1384,7 +1562,8 @@ namespace
         {
             sockaddr_in from{};
             int got = 0;
-            if (!PopPacket(n, buffer, sizeof(buffer), got, from))
+            uint64_t arrivedAt = 0;
+            if (!PopPacket(n, buffer, sizeof(buffer), got, from, &arrivedAt))
                 break;
             uint32_t magic = got >= 4 ? Get32(buffer) : 0;
             if (magic == HIT_MAGIC)
@@ -1392,7 +1571,7 @@ namespace
             else if (magic == JACK_MAGIC)
                 ReceiveJack(n, buffer, got, from);
             else
-                ReceivePad(n, buffer, got, from);
+                ReceivePad(n, buffer, got, from, arrivedAt);
         }
     }
 
@@ -1644,7 +1823,8 @@ namespace
         {
             sockaddr_in from{};
             int got = 0;
-            if (!PopPacket(n, buffer, sizeof(buffer), got, from))
+            uint64_t arrivedAt = 0;
+            if (!PopPacket(n, buffer, sizeof(buffer), got, from, &arrivedAt))
                 break;
             if (!SameAddress(from, n.peer))
                 continue;  // only the host's (it passes the other clients' pads on)
@@ -1671,7 +1851,7 @@ namespace
             }
             if (got < int(HEADER) || Get32(buffer) != MAGIC)
             {
-                ReceivePad(n, buffer, got, from);
+                ReceivePad(n, buffer, got, from, arrivedAt);
                 continue;
             }
             uint32_t sequence = Get32(buffer + 4), count = Get32(buffer + 8);
@@ -1698,6 +1878,14 @@ namespace
                 n.received++;
             }
         }
+    }
+
+    void DrainNetwork(Net& n)
+    {
+        if (n.role == Role::Host)
+            HostReceive(n);
+        else if (n.role == Role::Client)
+            ClientReceive(n);
     }
 
     // After the client's own actor update: every mirrored actor gets the host's transform.
@@ -1860,6 +2048,13 @@ namespace
 namespace mp
 {
     bool Online() { return Enabled() && N().role != Role::None; }
+
+    uint32_t LocalPlayerActor()
+    {
+        if (!Enabled() || !InLevel())
+            return 0;
+        return ActivePlayerActor(N(), 0);
+    }
 
     uint32_t PlayerSlot(uint32_t index) { return Online() ? SlotOf(N().slot, index) : index; }
 
@@ -2053,51 +2248,49 @@ namespace mp
         return true;
     }
 
-    // A remote player's copy here off (on the ground) from where its machine has it walks there on its
-    // stick (Steer, RemotePad); past TELEPORT_PAST it is teleported (CorrectRemotePlayers). While moving,
-    // Steer extrapolates remotePos by recent velocity and uses a wider deadzone + smooth ramp so normal
-    // packet latency never brakes a running Crash or triggers locomotion blend chatter. While idle,
-    // hysteresis (start past IDLE_STEER_START, stop within IDLE_STEER_STOP) prevents start/stop jitter.
+    // A remote player's copy here off (on the ground) from where its machine has it converges via
+    // collision-swept horizontal soft nudge (SoftNudgePhysics, sub_82145238) + stick guidance (Steer);
+    // past TELEPORT_PAST (grounded) or extreme air divergence it falls back to TeleportPlayer.
     constexpr float MOVE_STEER_FROM = 0.65f, IDLE_STEER_START = 0.45f, IDLE_STEER_STOP = 0.18f, TELEPORT_PAST = 4.0f;
-    // After a cutscene: the game places players 1 and 2, then Gather (mp_players.cpp, +500 ms) the others.
-    constexpr uint64_t CUTSCENE_QUIET_MS = 1500;
+    // After a cutscene: short settle window after CutscenePlaying() covers States 0-7.
+    constexpr uint64_t CUTSCENE_QUIET_MS = 600;
 
     // Each machine moves its own player and is the one that knows where it is: every other machine's copy
     // (played on the same pad, input mirroring) follows the position the owner sends with its pad, never
-    // this machine's own player. Up to TELEPORT_PAST its stick walks it there (Steer): a teleport is a jump
-    // and the falling animation, which the players saw every few seconds on the others. Teleported past
-    // that (or `snap`, if larger), or standing still for 1.5 s still more than 0.6 off (a wall, another
-    // player in the way). At most every 250 ms per player; a correction that does not hold (the place is
-    // taken here, or the player slides off it) is tried 3 times, then left until the owner moves.
-    // Not for a player knocked out or just back (it lies and comes back at the same place everywhere).
+    // this machine's own player. Sub-4-unit horizontal lag (including behind-lag during full-speed runs and
+    // jumps, which stick steering alone cannot close) is closed smoothly via SoftNudgePhysics (ellipsoid-swept
+    // move that preserves ground/air controller and jump momentum). Mid-air teleports are avoided for normal
+    // jump arc phase lag so CActionTeleport never kills a jump into falling state.
     void CorrectRemotePlayers(PPCContext& ctx, uint8_t* base, Net& n)
     {
         uint64_t now = mp::NowMs();
+        float dtSec = n.lastCorrectAt && now > n.lastCorrectAt ? std::clamp(float(now - n.lastCorrectAt) * 0.001f, 0.005f, 0.05f) : 0.033f;
+        n.lastCorrectAt = now;
         if (cutscenes::CutscenePlaying() || now < n.quietUntil)
             return;
         for (uint32_t slot = 0; slot < n.players && slot < MAX_PLAYERS; ++slot)
         {
             uint32_t index = LocalIndex(n.slot, slot);
-            float want[3];
-            bool inPlay;
-            uint64_t at;
+            float want[3], vel[3];
+            bool inPlay, ownerRiding, ownerAirborne, stickActive;
+            uint64_t at, ownerGroundedSince;
             {
                 std::lock_guard<std::mutex> lock(n.padMutex);
                 memcpy(want, n.remotePos[slot], sizeof(want));
+                memcpy(vel, n.remoteVel[slot], sizeof(vel));
                 inPlay = n.remoteInPlay[slot];
+                ownerRiding = n.remoteRiding[slot];
+                ownerAirborne = n.remoteAirborne[slot];
+                stickActive = n.remotePad[slot].sThumbLX != 0 || n.remotePad[slot].sThumbLY != 0;
                 at = n.remotePosAt[slot];
+                ownerGroundedSince = n.remoteGroundedSince[slot];
             }
             uint32_t ridingTitan = index ? JackedTitanOfPlayer(n, index) : 0;
             uint32_t actor = index ? (ridingTitan ? ridingTitan : PlayerActor(index)) : 0;
             uint32_t xform = actor ? LoadBE32(actor + 44) : 0;
             if (!GuestPointer(xform) || !inPlay || !at || now - at > 1000 || !mp::PlayerOnFoot(index) || mp::HitpointsHeld(index))
                 continue;
-            // Don't teleport a remote Crash while its owner is riding a titan and we haven't mounted yet (or vice versa).
-            bool ownerRiding = false;
-            {
-                std::lock_guard<std::mutex> lock(n.padMutex);
-                ownerRiding = n.remoteRiding[slot];
-            }
+            // Don't nudge/teleport a remote Crash while its owner is riding a titan and we haven't mounted yet (or vice versa).
             if (ownerRiding != (ridingTitan != 0))
                 continue;
             float* last = n.lastRecordPos[index];
@@ -2113,26 +2306,85 @@ namespace mp
                 memcpy(mine, here, sizeof(here));
                 n.localMovedAt[index] = now;
             }
-            bool stuck = now - n.recordMovedAt[index] >= 1500 && now - n.localMovedAt[index] >= 1500;
-            float limit = stuck ? 0.6f : std::max(n.snap, TELEPORT_PAST);
-            float dx = here[0] - want[0], dy = here[1] - want[1], dz = here[2] - want[2];
+            // Extrapolate owner horizontal position by arrival age (up to 100 ms) while moving/airborne.
+            float target[3] = { want[0], want[1], want[2] };
+            if (stickActive || ownerAirborne)
+            {
+                float age = std::clamp(float(now > at ? now - at : 0) * 0.001f, 0.0f, 0.10f);
+                target[0] += vel[0] * age;
+                target[2] += vel[2] * age;
+            }
+            uint32_t physics = ActivePlayerPhysics(n, index);
+            float localVy = 0.0f;
+            bool copyAirborne = PhysicsAirborne(physics, &localVy);
+            bool eitherAirborne = ownerAirborne || copyAirborne;
+
+            float dx = target[0] - here[0], dy = target[1] - here[1], dz = target[2] - here[2];
+            float horiz = std::sqrt(dx * dx + dz * dz);
+            float dist3d = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+            // Smooth collision-swept horizontal nudge for moderate lag (0.35..TELEPORT_PAST): closes
+            // behind-lag on full-speed runs and aligns ledge takeoffs without triggering CActionTeleport.
+            if (physics && now - n.lastSnap[index] >= 100 && horiz > 0.35f && horiz <= TELEPORT_PAST)
+            {
+                float rate = eitherAirborne ? 2.6f : 4.2f;
+                float maxStep = std::clamp(dtSec * rate, 0.03f, 0.14f);
+                float step = std::min((horiz - 0.25f) * 0.25f, maxStep);
+                if (step > 0.005f)
+                {
+                    if (SoftNudgePhysics(ctx, base, physics, dx / horiz * step, dz / horiz * step))
+                    {
+                        n.nudges++;
+                        here[0] = LoadF(xform + 48);
+                        here[1] = LoadF(xform + 52);
+                        here[2] = LoadF(xform + 56);
+                        dx = target[0] - here[0];
+                        dy = target[1] - here[1];
+                        dz = target[2] - here[2];
+                        horiz = std::sqrt(dx * dx + dz * dz);
+                        dist3d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    }
+                }
+            }
+
+            bool stuck = !eitherAirborne && now - n.recordMovedAt[index] >= 1500 && now - n.localMovedAt[index] >= 1500;
+            bool needTeleport = false;
+            if (eitherAirborne)
+            {
+                // Mid-air protection: let normal jump/double-jump arcs finish instead of snapping mid-air
+                // and killing jump velocity. Only hard-teleport on extreme separation or a missed ledge fall.
+                bool fellBelowGroundedOwner = !ownerAirborne && (here[1] - target[1]) < -3.5f && localVy < -2.0f;
+                needTeleport = horiz > 9.0f || dist3d > 11.0f || fellBelowGroundedOwner;
+            }
+            else
+            {
+                float hLimit = std::max(n.snap, TELEPORT_PAST);
+                bool settled = !ownerGroundedSince || (now >= ownerGroundedSince && now - ownerGroundedSince >= 150);
+                if (stuck && dist3d > 0.6f)
+                    needTeleport = true;
+                else if (horiz > hLimit)
+                    needTeleport = true;
+                else if (settled && std::abs(dy) > 2.5f)
+                    needTeleport = true;
+            }
             float* prev = n.lastSnapPos[index];
             bool same = std::abs(prev[0] - want[0]) + std::abs(prev[1] - want[1]) + std::abs(prev[2] - want[2]) < 0.1f;
-            if (dx * dx + dy * dy + dz * dz <= limit * limit || now - n.lastSnap[index] < 250 || (same && n.snapRepeats[index] >= 3))
+            if (!needTeleport || now - n.lastSnap[index] < 250 || (same && n.snapRepeats[index] >= 3))
                 continue;
             n.lastSnap[index] = now;
             n.snapRepeats[index] = same ? n.snapRepeats[index] + 1 : 1;
             memcpy(prev, want, sizeof(want));
+            float snapY = want[1] + (eitherAirborne ? 0.0f : 0.08f);
             bool moved = ridingTitan
-                             ? TeleportPhysics(ctx, base, FindPhysics(n, ridingTitan), want[0], want[1], want[2])
-                             : TeleportPlayer(ctx, base, actor, want[0], want[1], want[2]);
+                             ? TeleportPhysics(ctx, base, FindPhysics(n, ridingTitan), want[0], snapY, want[2])
+                             : TeleportPlayer(ctx, base, actor, want[0], snapY, want[2]);
             if (moved)
             {
                 n.teleports++;
                 if (mp::Trace())
-                    Log("[mp] P%u%s (slot %u) off by %.2f: to its machine's (%.1f, %.1f, %.1f)", index + 1,
-                        ridingTitan ? " [titan]" : "", slot + 1,
-                        std::sqrt(dx * dx + dy * dy + dz * dz), want[0], want[1], want[2]);
+                    Log("[mp] P%u%s (slot %u) off by %.2f (h=%.2f y=%.2f air=%d/%d): to its machine's (%.1f, %.1f, %.1f)",
+                        index + 1, ridingTitan ? " [titan]" : "", slot + 1, dist3d, horiz, dy,
+                        int(ownerAirborne), int(copyAirborne), want[0], snapY, want[2]);
             }
         }
     }
@@ -2232,35 +2484,70 @@ namespace mp
         pad.wButtons &= ~(0x0010 | 0x0020);
         if (!poll)
             return;
+        uint64_t now = NowMs();
+        {
+            std::lock_guard<std::mutex> lock(n.padMutex);
+            n.pollEpoch++;
+        }
         float forward[2] = {0, 0};
         CameraForward(forward[0], forward[1]);
-        float where[3];
-        bool inPlay, riding;
+        // Read live local actor position & CPhysicsBehaviour airborne state on the game thread so the
+        // packet never ships Frame N-1's stale myPos alongside Frame N's jump button.
+        float where[3] = {};
+        bool inPlay = false, riding = false, airborne = false;
+        bool quiet = cutscenes::CutscenePlaying() || now < n.quietUntil;
+        if (!quiet && mp::PlayerOnFoot(0) && !mp::HitpointsHeld(0))
+        {
+            uint32_t ridingTitan = JackedTitanOfPlayer(n, 0);
+            uint32_t actor = ridingTitan ? ridingTitan : PlayerActor(0);
+            uint32_t xf = actor ? LoadBE32(actor + 44) : 0;
+            if (GuestPointer(xf))
+            {
+                where[0] = LoadF(xf + 48);
+                where[1] = LoadF(xf + 52);
+                where[2] = LoadF(xf + 56);
+                inPlay = true;
+                riding = ridingTitan != 0;
+                airborne = PhysicsAirborne(ActivePlayerPhysics(n, 0));
+            }
+        }
+        else
         {
             std::lock_guard<std::mutex> lock(n.padMutex);
             memcpy(where, n.myPos, sizeof(where));
-            inPlay = n.myInPlay;
+            inPlay = n.myInPlay && !quiet;
             riding = n.myRiding;
         }
-        uint64_t now = NowMs();
         uint64_t elapsed = now - n.lastPadSend;
         bool buttonsChanged = pad.wButtons != n.lastSentPad.wButtons ||
-                              pad.bLeftTrigger != n.lastSentPad.bLeftTrigger ||
-                              pad.bRightTrigger != n.lastSentPad.bRightTrigger;
+                              (pad.bLeftTrigger >= 30) != (n.lastSentPad.bLeftTrigger >= 30) ||
+                              (pad.bRightTrigger >= 30) != (n.lastSentPad.bRightTrigger >= 30);
+        if (buttonsChanged)
+        {
+            uint16_t serial = ++n.sentBtnSerial;
+            n.sentBtnRing[serial & 7] = { serial, uint32_t(now), pad.wButtons, pad.bLeftTrigger, pad.bRightTrigger };
+            if (n.sentBtnCount < 8)
+                n.sentBtnCount++;
+            n.padBurstLeft = 2;  // re-send the new edge log on the next 2 polls for UDP loss resilience
+        }
         bool padChanged = buttonsChanged || memcmp(&pad, &n.lastSentPad, sizeof(pad)) != 0;
         bool stickActive = pad.sThumbLX != 0 || pad.sThumbLY != 0;
         bool camChanged = std::abs(forward[0] - n.lastSentForward[0]) + std::abs(forward[1] - n.lastSentForward[1]) > 0.002f;
         bool posChanged = std::abs(where[0] - n.lastSentPos[0]) + std::abs(where[1] - n.lastSentPos[1]) +
                           std::abs(where[2] - n.lastSentPos[2]) > 0.01f;
-        // Send button/trigger edges immediately; while moving or rotating the camera (even with a steady
-        // stick or WASD), send every frame up to ~60 Hz (14 ms min) so the peer never sees 15-20 Hz
-        // stepped camera axes or stale positions; when completely idle, keep the 50 ms heartbeat.
+        // Send button/trigger edges immediately (+ 2-poll burst); while moving, airborne, or rotating
+        // camera send every frame up to ~60 Hz (14 ms min); when completely idle keep the 50 ms heartbeat.
         bool shouldSend = false;
         if (buttonsChanged)
             shouldSend = true;
+        else if (n.padBurstLeft > 0)
+        {
+            shouldSend = true;
+            n.padBurstLeft--;
+        }
         else if (padChanged)
             shouldSend = elapsed >= 8;
-        else if (stickActive || camChanged || posChanged)
+        else if (stickActive || camChanged || posChanged || airborne)
             shouldSend = elapsed >= 14;
         else
             shouldSend = elapsed >= 50;
@@ -2274,6 +2561,7 @@ namespace mp
         memcpy(n.lastSentPos, where, sizeof(where));
         n.lastPadSend = now;
         std::vector<uint8_t> packet;
+        packet.reserve(PAD_PACKET_V2);
         Put32(packet, INPUT_MAGIC);
         Put32(packet, n.slot);
         Put32(packet, uint32_t(++n.sentPadSequence));
@@ -2285,19 +2573,45 @@ namespace mp
             memcpy(&bits, &f, 4);
             Put32(packet, bits);
         }
-        Put32(packet, (inPlay ? 1u : 0u) | (riding ? 2u : 0u));
+        Put32(packet, (inPlay ? 1u : 0u) | (riding ? 2u : 0u) | (airborne ? 4u : 0u));
+        // Backwards-compatible V2 tail (32 bytes): sender timestamp, airborne bit, and 4 newest button edges.
+        uint32_t sendMs = uint32_t(now);
+        Put32(packet, sendMs);
+        uint8_t logCount = uint8_t(std::min<uint32_t>(n.sentBtnCount, 4));
+        packet.push_back(logCount);
+        packet.push_back(airborne ? 1u : 0u);
+        Put16(packet, n.sentBtnSerial);
+        for (int i = 0; i < 4; ++i)
+        {
+            if (i < int(logCount))
+            {
+                const Net::SentBtnChange& c = n.sentBtnRing[(n.sentBtnSerial - uint16_t(i)) & 7];
+                uint32_t ago = sendMs - c.ms;
+                Put16(packet, uint16_t(std::min<uint32_t>(ago, 65535u)));
+                Put16(packet, c.buttons);
+                packet.push_back(c.lt);
+                packet.push_back(c.rt);
+            }
+            else
+            {
+                Put16(packet, 0);
+                Put16(packet, 0);
+                packet.push_back(0);
+                packet.push_back(0);
+            }
+        }
         SendToPeers(n, packet.data(), packet.size());
     }
 
-    // A remote player's copy here off (on the ground) from where its machine has it, up to TELEPORT_PAST:
-    // a world stick correction (x, z; full = 32767). Its machine's position comes with its pad (n.remotePos);
-    // padMutex held.
-    bool Steer(Net& n, uint32_t slot, uint32_t index, bool moving, float out[2])
+    // Gentle world-stick guidance for a remote player's copy (x, z; full = 32767). Behind-lag at full speed
+    // is closed cleanly by SoftNudgePhysics; Steer handles lateral alignment, ahead slow-down, and grounded
+    // idle catch-up without disturbing vertical jumps or shrinking square-diagonal sticks. padMutex held.
+    bool Steer(Net& n, uint32_t slot, uint32_t index, bool moving, float ownerWx, float ownerWz, float out[2])
     {
         uint64_t now = NowMs();
         uint64_t at = n.remotePosAt[slot];
-        if (!n.remoteInPlay[slot] || !at || now - at > 1000 || !mp::PlayerOnFoot(index) || mp::HitpointsHeld(index) ||
-            cutscenes::CutscenePlaying() || now < n.quietUntil)
+        if (!n.remoteInPlay[slot] || !at || now - at > 1000 || now - n.lastSnap[index] < 100 || !mp::PlayerOnFoot(index) ||
+            mp::HitpointsHeld(index) || cutscenes::CutscenePlaying() || now < n.quietUntil)
         {
             n.remoteIdleSteer[slot] = false;
             return false;
@@ -2314,12 +2628,11 @@ namespace mp
             n.remoteIdleSteer[slot] = false;
             return false;
         }
+        bool airborne = n.remoteAirborne[slot] || PhysicsAirborne(ActivePlayerPhysics(n, index));
         float tx = n.remotePos[slot][0], tz = n.remotePos[slot][2];
-        if (moving)
+        if (moving || airborne)
         {
-            // Extrapolate along smoothed velocity for the packet age (clamped to 80 ms) so normal
-            // network/frame latency does not leave remotePos behind and pull against a running Crash.
-            float age = std::clamp(float(now - at) * 0.001f, 0.0f, 0.08f);
+            float age = std::clamp(float(now > at ? now - at : 0) * 0.001f, 0.0f, 0.10f);
             tx += n.remoteVel[slot][0] * age;
             tz += n.remoteVel[slot][2] * age;
         }
@@ -2333,13 +2646,39 @@ namespace mp
         if (moving)
         {
             n.remoteIdleSteer[slot] = false;
-            if (d <= MOVE_STEER_FROM)
+            float wlen = std::sqrt(ownerWx * ownerWx + ownerWz * ownerWz);
+            if (!(wlen > 1.0f))
                 return false;
-            // Smooth linear ramp from 0 at MOVE_STEER_FROM to 0.55 full stick at 2.5 units off:
-            // gently guides drift without an abrupt stick step that restarts run/walk blends.
-            float speed = std::clamp((d - MOVE_STEER_FROM) / 1.85f, 0.0f, 1.0f) * 0.55f * 32767.0f;
-            out[0] = dx / d * speed, out[1] = dz / d * speed;
+            float ux = ownerWx / wlen, uz = ownerWz / wlen;     // forward unit vector of owner's stick
+            float px = -uz, pz = ux;                            // lateral unit vector
+            float along = dx * ux + dz * uz;                    // >0 = copy behind owner, <0 = copy ahead
+            float lat = dx * px + dz * pz;
+            float corrAlong = 0.0f, corrLat = 0.0f;
+            if (airborne)
+            {
+                // Airborne: gentle lateral alignment only; never brake forward jump speed.
+                if (std::abs(lat) > 0.75f)
+                    corrLat = (lat > 0 ? 1.0f : -1.0f) * std::clamp((std::abs(lat) - 0.75f) / 2.0f, 0.0f, 1.0f) * 0.30f * 32767.0f;
+            }
+            else
+            {
+                if (std::abs(lat) > 0.50f)
+                    corrLat = (lat > 0 ? 1.0f : -1.0f) * std::clamp((std::abs(lat) - 0.50f) / 1.8f, 0.0f, 1.0f) * 0.45f * 32767.0f;
+                // Only trim speed if copy is ahead of owner; behind-lag is closed by SoftNudgePhysics.
+                if (along < -MOVE_STEER_FROM)
+                    corrAlong = -std::clamp((-along - MOVE_STEER_FROM) / 2.0f, 0.0f, 1.0f) * 0.40f * 32767.0f;
+            }
+            if (corrAlong == 0.0f && corrLat == 0.0f)
+                return false;
+            out[0] = ux * corrAlong + px * corrLat;
+            out[1] = uz * corrAlong + pz * corrLat;
             return true;
+        }
+        // Idle: never push a straight-up jump sideways in mid-air.
+        if (airborne)
+        {
+            n.remoteIdleSteer[slot] = false;
+            return false;
         }
         if (!n.remoteIdleSteer[slot])
         {
@@ -2357,7 +2696,7 @@ namespace mp
         return true;
     }
 
-    bool RemotePad(uint32_t user, void* pad)
+    bool RemotePad(uint32_t user, void* pad, bool poll)
     {
         if (!Enabled())
             return false;
@@ -2366,6 +2705,9 @@ namespace mp
         // on the pad of the slot it plays; a player that went quiet leaves its Crash standing.
         if (n.role == Role::None || user == 0 || user >= n.players || !InLevel())
             return false;
+        // Drain waiting network packets right before polling so remote jumps/inputs arrive 1 frame earlier.
+        if (poll)
+            DrainNetwork(n);
         uint32_t slot = SlotOf(n.slot, user);
         XINPUT_GAMEPAD& game = *static_cast<XINPUT_GAMEPAD*>(pad);
         game = {};
@@ -2375,8 +2717,39 @@ namespace mp
             return true;
         {
             std::lock_guard<std::mutex> lock(n.padMutex);
-            if (n.remotePadAt[slot] && NowMs() - n.remotePadAt[slot] <= 2000)
+            uint64_t now = NowMs();
+            bool fresh = n.remotePadAt[slot] && now - n.remotePadAt[slot] <= 2000;
+            if (fresh)
+            {
                 memcpy(pad, &n.remotePad[slot], sizeof(XINPUT_GAMEPAD));
+                if (poll && n.remoteBtnConsumedEpoch[slot] != n.pollEpoch)
+                {
+                    n.remoteBtnConsumedEpoch[slot] = n.pollEpoch;
+                    if (!n.remoteBtnQueue[slot].empty())
+                    {
+                        const Net::BtnEvent& next = n.remoteBtnQueue[slot].front();
+                        uint32_t wantHold = next.senderMs - n.remoteBtnShown[slot].senderMs;
+                        if (wantHold > 500)
+                            wantHold = 0;
+                        uint64_t heldFor = n.remoteBtnShownAt[slot] && now >= n.remoteBtnShownAt[slot] ? now - n.remoteBtnShownAt[slot] : 9999;
+                        if (n.remoteBtnQueue[slot].size() >= 3 || wantHold <= 8 || heldFor + 8 >= wantHold)
+                        {
+                            n.remoteBtnShown[slot] = next;
+                            n.remoteBtnShownAt[slot] = now;
+                            n.remoteBtnQueue[slot].pop_front();
+                        }
+                    }
+                    else
+                    {
+                        n.remoteBtnShown[slot].buttons = n.remotePad[slot].wButtons;
+                        n.remoteBtnShown[slot].lt = n.remotePad[slot].bLeftTrigger;
+                        n.remoteBtnShown[slot].rt = n.remotePad[slot].bRightTrigger;
+                    }
+                }
+                game.wButtons = n.remoteBtnShown[slot].buttons;
+                game.bLeftTrigger = n.remoteBtnShown[slot].lt;
+                game.bRightTrigger = n.remoteBtnShown[slot].rt;
+            }
             // The left stick as the sender meant it in the world: from its camera's axes to this one's.
             float fx = n.remoteForward[slot][0], fz = n.remoteForward[slot][1], gx = 0, gz = 0;
             bool camera = CameraForward(gx, gz);
@@ -2386,21 +2759,28 @@ namespace mp
                 float sx = game.sThumbLX, sy = game.sThumbLY;
                 wx = sx * fz + sy * fx, wz = -sx * fx + sy * fz;  // stick.x * right + stick.y * forward
             }
-            // Off from where its machine has it: the stick walks it there (Steer), no teleport (CorrectRemotePlayers).
+            // Off from where its machine has it: gentle steer without shrinking square-diagonal sticks.
             bool moving = wx != 0.0f || wz != 0.0f;
             float steer[2];
-            bool steering = camera && Steer(n, slot, user, moving, steer);
+            bool steering = camera && Steer(n, slot, user, moving, wx, wz, steer);
             if (steering)
             {
                 wx = moving ? wx + steer[0] : steer[0];
                 wz = moving ? wz + steer[1] : steer[1];
-                if (float length = std::sqrt(wx * wx + wz * wz); length > 32767.0f)
-                    wx *= 32767.0f / length, wz *= 32767.0f / length;
             }
             if (wx || wz)
             {
                 float sx = game.sThumbLX, sy = game.sThumbLY;
                 float rx = wx * gz - wz * gx, ry = wx * gx + wz * gz;   // onto this camera's right / forward
+                // Square-preserving uniform scale: preserves exact movement angle (no 8 deg per-axis clamp bend)
+                // and keeps full square/WASD diagonal speed instead of circular-clamping down by 30%.
+                float maxAxis = std::max(std::abs(rx), std::abs(ry));
+                if (maxAxis > 32767.0f)
+                {
+                    float scale = 32767.0f / maxAxis;
+                    rx *= scale;
+                    ry *= scale;
+                }
                 game.sThumbLX = int16_t(std::clamp(rx, -32768.0f, 32767.0f));
                 game.sThumbLY = int16_t(std::clamp(ry, -32768.0f, 32767.0f));
                 static uint64_t traced[MAX_PLAYERS];
@@ -2485,8 +2865,25 @@ namespace mp
             memset(n.remoteVel, 0, sizeof(n.remoteVel));
             memset(n.remoteIdleSteer, 0, sizeof(n.remoteIdleSteer));
             memset(n.remoteRiding, 0, sizeof(n.remoteRiding));
+            memset(n.remoteAirborne, 0, sizeof(n.remoteAirborne));
+            memset(n.remoteGroundedSince, 0, sizeof(n.remoteGroundedSince));
+            memset(n.remoteSendMs, 0, sizeof(n.remoteSendMs));
+            memset(n.haveRemoteSendMs, 0, sizeof(n.haveRemoteSendMs));
+            memset(n.remoteBtnSerial, 0, sizeof(n.remoteBtnSerial));
+            memset(n.haveBtnSerial, 0, sizeof(n.haveBtnSerial));
+            memset(n.remoteBtnShown, 0, sizeof(n.remoteBtnShown));
+            memset(n.remoteBtnShownAt, 0, sizeof(n.remoteBtnShownAt));
+            memset(n.remoteBtnConsumedEpoch, 0, sizeof(n.remoteBtnConsumedEpoch));
+            for (auto& q : n.remoteBtnQueue)
+                q.clear();
             memset(n.remoteNotRidingSince, 0, sizeof(n.remoteNotRidingSince));
         }
+        memset(n.sentBtnRing, 0, sizeof(n.sentBtnRing));
+        n.sentBtnCount = 0;
+        n.sentBtnSerial = 0;
+        n.padBurstLeft = 0;
+        n.lastCorrectAt = 0;
+        n.nudges = 0;
         memset(n.lastSentForward, 0, sizeof(n.lastSentForward));
         memset(n.lastSentPos, 0, sizeof(n.lastSentPos));
         memset(n.lastSnap, 0, sizeof(n.lastSnap));
@@ -2506,6 +2903,8 @@ namespace mp
             if (inLevel && n.role != Role::None)
                 NewLevel(n);
         }
+        // Drain incoming packets BEFORE CorrectRemotePlayers so corrections use this frame's remotePos.
+        DrainNetwork(n);
         if (n.role != Role::None && inLevel)
         {
             FixLooks(ctx, base, n, n.players);
@@ -2519,16 +2918,15 @@ namespace mp
         if (n.role == Role::Host)
             HostTick(ctx, base, n);
         else if (n.role == Role::Client)
-        {
-            ClientReceive(n);
             ApplyJacks(ctx, base, n);
-        }
     }
 }
 
 // CActorManager::vf10: the actors' update; on a client the host's transforms go in right after it.
 PPC_FUNC(sub_82092668)
 {
+    if (mp::Online() && mp::menu::HoldingWorld())
+        return;
     __imp__sub_82092668(ctx, base);
     if (mp::Enabled() && N().role == Role::Client)
         ClientApply(ctx, base, N());
@@ -2543,6 +2941,8 @@ static bool ClientSuppresses(bool what)
 
 PPC_FUNC(sub_82099058)
 {
+    if (mp::Online() && mp::menu::HoldingWorld())
+        return;
     if (ClientSuppresses(N().suppressAi))
         return;
     __imp__sub_82099058(ctx, base);
@@ -2550,6 +2950,8 @@ PPC_FUNC(sub_82099058)
 
 PPC_FUNC(sub_8220AC38)
 {
+    if (mp::Online() && mp::menu::HoldingWorld())
+        return;
     if (ClientSuppresses(N().suppressObjectives))
         return;
     if (mp::Online())

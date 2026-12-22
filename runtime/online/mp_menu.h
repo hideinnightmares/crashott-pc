@@ -55,6 +55,10 @@ namespace mp::menu
     // Hidden from the game: BACK while the HUB panel shows (it opens the lobby).
     uint16_t HiddenButtons();
 
+    // True while the level-load barrier at NODE_IN_GAME (630) is waiting for peers to finish loading,
+    // so world/objective updates pause together until all machines enter the level.
+    bool HoldingWorld();
+
     // Game thread, from the frontend's conditions (sub_820F9BA8, the screen shown): the exits these
     // screens take (host new / load game, a client's level start), the new game's way to the HUB and
     // the host's level start / return.

@@ -419,7 +419,7 @@ namespace
                 connected = true;
             }
             // Online prototype host: a client's controller (online/mp.h).
-            if (mp::RemotePad(user, &state.Gamepad))
+            if (mp::RemotePad(user, &state.Gamepad, poll))
                 connected = true;
             // The settings screen and the console hide every controller from the game, not only player 1's.
             if (settings::menu::BlocksGameInput() || dev::console::BlocksGameInput() || mp::menu::BlocksGameInput() ||

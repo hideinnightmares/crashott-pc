@@ -161,6 +161,7 @@ namespace mp::menu
         std::atomic<uint64_t> g_hostGoAt{ 0 };
         int g_levelPick = -1;  // the level shown on the lobby's LEVEL row (an index of the game's levels)
         bool g_cutsceneHold = false;  // game thread: at a cutscene's start (lobby::HoldAtCutscene) since the last other node
+        std::atomic<bool> g_holdingWorld{ false };  // true while NODE_IN_GAME load barrier pauses the world for peers
         std::atomic<bool> g_pickerHost{ false };
         void OpenPicker(bool host);
         std::atomic<uint32_t> g_node{ UINT32_MAX };
@@ -2011,6 +2012,7 @@ namespace mp::menu
                     return EXIT_CONTINUE_STORY;
                 if (go >= 0)
                 {
+                    lobby::HostLevelStarted(go);
                     PPCContext call = ctx;
                     call.r3.u64 = tree;
                     call.r4.s64 = go;
@@ -2036,14 +2038,24 @@ namespace mp::menu
             {
                 g_cutsceneHold = true;
                 if (lobby::HoldAtCutscene(load ? NODE_IN_GAME : uint32_t(exit), load))
+                {
+                    g_holdingWorld = load;
                     return -1;
+                }
+                g_holdingWorld = false;
             }
-            else if (g_cutsceneHold && node != NODE_IN_GAME)
+            else
             {
-                g_cutsceneHold = false;
-                lobby::CutsceneHoldDone();
+                g_holdingWorld = false;
+                if (g_cutsceneHold && node != NODE_IN_GAME)
+                {
+                    g_cutsceneHold = false;
+                    lobby::CutsceneHoldDone();
+                }
             }
         }
+        else
+            g_holdingWorld = false;
         // Client: the host started a level.
         if (state == lobby::State::Joined && exit < 0 && (node == NODE_OPTIONS || node == NODE_MAIN_MENU || node == NODE_HUB || node == NODE_SKINS))
         {
@@ -2065,6 +2077,11 @@ namespace mp::menu
             }
         }
         return exit;
+    }
+
+    bool HoldingWorld()
+    {
+        return g_holdingWorld.load(std::memory_order_relaxed);
     }
 
     void Draw(uint32_t width, uint32_t height)
