@@ -261,6 +261,8 @@ PPC_FUNC(sub_8211FD78)
     uint32_t stateBefore = beh ? LoadBE32(beh + 1116) : 0;
     if (dev::OneHitTitans() && ctx.f1.f64 < 0.0 && !t_resetStun)
         ctx.f1.f64 = -1.0e9;
+    else if (!t_resetStun)
+        ctx.f1.f64 = mp::ScaleStaminaLoss(beh, delta);
     __imp__sub_8211FD78(ctx, base);
     uint32_t stateAfter = beh ? LoadBE32(beh + 1116) : 0;
     mp::StaminaChanged(beh, delta, stateBefore, stateAfter);

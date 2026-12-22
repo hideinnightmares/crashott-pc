@@ -34,14 +34,15 @@ namespace mp::lobby
 {
     namespace
     {
-        constexpr uint32_t VERSION = 12;  // 2: the password goes hashed (PasswordHash); 3: cutscene skips in the roster; 4: positions in the pads;
+        constexpr uint32_t VERSION = 13;  // 2: the password goes hashed (PasswordHash); 3: cutscene skips in the roster; 4: positions in the pads;
                                          // 5: up to 8 players; 6: the players' colours (HELLO / PING: asked for, ROSTER: given);
                                          // 7: the players' skins (HELLO / PING / ROSTER); 8: cutscenes start together (PING: where a
                                          // client waits, ROSTER: the host's go);
                                          // 9: a client's hits go to the host (HIT packets, mp_net.cpp);
                                          // 10: hits carry the stage's strength, the host sends STAGE packets;
                                          // 11: spawned actors named the same everywhere, only characters' transforms mirrored;
-                                         // 12: host unlocked moves bitmask + max hitpoints in ROSTER, in-level reconnect window
+                                         // 12: host unlocked moves bitmask + max hitpoints in ROSTER, in-level reconnect window;
+                                         // 13: sequenced ROSTER with CO-OP SCALING and the level's fixed player count.
         constexpr uint64_t RESEND_MS = 500, TIMEOUT_MS = 6000, IN_GAME_TIMEOUT_MS = 15000, IN_GAME_CLIENT_TIMEOUT_MS = 18000, REJOIN_KEEP_MS = 60000;
         constexpr uint64_t DISCOVER_MS = 1000, SERVER_TTL_MS = 3500, JOIN_TIMEOUT_MS = 6000;
         constexpr uint64_t SKIP_KEEP_MS = 20000;  // a client still not at the cutscene the host skipped: forgotten after this
@@ -77,6 +78,8 @@ namespace mp::lobby
             bool inGame = false;
             int32_t startLevel = -1;
             uint32_t startId = 0;
+            uint32_t levelPlayers = 0;
+            uint32_t rosterSequence = 0;  // last sent on the host, last accepted on the client
             uint32_t skipId = 0, skipNode = 0;  // the cutscenes the host skipped (a counter) and the last one's node
             uint32_t go = 0;  // the last cutscene everybody was let into (HoldAtCutscene; host: given, client: the host's)
             uint32_t hostMovesMask = 0;  // unlocked moves bitmask (0..26) synced from host
@@ -259,6 +262,7 @@ namespace mp::lobby
             if (!s.inGame)
             {
                 mp::SetSession(true, count);
+                net::SetCoopScaling(s.options.coopScaling);
                 net::SetRole(net::Role::Host, 0, count, 0, 0);
             }
             for (uint32_t slot = 1; slot < MAX_PLAYERS; ++slot)
@@ -323,11 +327,14 @@ namespace mp::lobby
         {
             ResolveColours(s);
             Writer w(ROSTER, s.sessionId);
+            w.Put32(++s.rosterSequence);
             w.Put32(s.startId);
             w.Put32(uint32_t(s.startLevel));
             w.Put8(s.inGame);
+            w.Put8(s.levelPlayers);
             w.Put8(s.options.maxPlayers);
             w.Put8(s.options.knockOutSeconds);
+            w.Put8(s.options.coopScaling);
             w.Put8(!s.password.empty());
             w.Put8(Count(s));
             for (uint32_t slot = 0; slot < MAX_PLAYERS; ++slot)
@@ -635,13 +642,18 @@ namespace mp::lobby
                 if (r.ok && token == s.token)
                     s.pingMs = uint32_t(now) - sent;
             }
-            else if (type == ROSTER && s.state == State::Joined)
+            else if (type == ROSTER && s.state == State::Joined && session == s.sessionId)
             {
+                uint32_t sequence = r.Get32();
+                if (int32_t(sequence - s.rosterSequence) <= 0)
+                    return;
                 uint32_t startId = r.Get32();
                 int32_t level = int32_t(r.Get32());
                 bool inGame = r.Get8();
-                s.options.maxPlayers = r.Get8();
-                s.options.knockOutSeconds = r.Get8();
+                uint32_t levelPlayers = r.Get8();
+                uint32_t maxPlayers = r.Get8();
+                uint32_t knockOutSeconds = r.Get8();
+                bool coopScaling = r.Get8();
                 bool locked = r.Get8();
                 (void)locked;
                 uint32_t count = r.Get8();
@@ -666,8 +678,16 @@ namespace mp::lobby
                 uint32_t skipId = r.Get32(), skipNode = r.Get32(), go = r.Get32();
                 uint32_t hostMoves = r.Get32();
                 uint16_t hostMaxHp = uint16_t(r.Get16());
-                if (!r.ok)
+                if (!r.ok || (inGame && (levelPlayers == 0 || levelPlayers > MAX_PLAYERS)))
                     return;
+                bool firstRoster = s.rosterSequence == 0;
+                s.rosterSequence = sequence;
+                s.options.maxPlayers = maxPlayers;
+                s.options.knockOutSeconds = knockOutSeconds;
+                if (firstRoster || s.options.coopScaling != coopScaling)
+                    Log("[lobby] synced co-op scaling: %s", coopScaling ? "ON" : "OFF");
+                s.options.coopScaling = coopScaling;
+                net::SetCoopScaling(coopScaling);
                 s.go = go;
                 if (s.hostMovesMask != hostMoves || s.hostMaxHp != hostMaxHp)
                 {
@@ -718,11 +738,11 @@ namespace mp::lobby
                     s.seenStartId = startId;
                     if (inGame && level >= 0 && !first)
                     {
-                        s.slot = mySlot, s.rosterPlayers = count;
-                        mp::SetSession(true, count);
-                        net::SetRole(net::Role::Client, s.slot, count, s.hostIp, s.hostPort);
+                        s.slot = mySlot, s.rosterPlayers = levelPlayers;
+                        mp::SetSession(true, levelPlayers);
+                        net::SetRole(net::Role::Client, s.slot, levelPlayers, s.hostIp, s.hostPort);
                         s.pendingStart = level;
-                        Log("[lobby] the host started level %d: following (player %u of %u)", level, s.slot + 1, count);
+                        Log("[lobby] the host started level %d: following (player %u of %u)", level, s.slot + 1, levelPlayers);
                     }
                 }
             }
@@ -1232,11 +1252,13 @@ namespace mp::lobby
     void SetOptions(const Options& options)
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_s.state != State::Hosting)
+        if (g_s.state != State::Hosting || g_s.inGame)
             return;
         g_s.options = options;
         g_s.options.maxPlayers = std::clamp<uint32_t>(options.maxPlayers, std::max<uint32_t>(2, Count(g_s)), MAX_PLAYERS);
-        Log("[lobby] options: %u players, knock-out %u s", g_s.options.maxPlayers, g_s.options.knockOutSeconds);
+        net::SetCoopScaling(g_s.options.coopScaling);
+        Log("[lobby] options: %u players, knock-out %u s, co-op scaling %s", g_s.options.maxPlayers,
+            g_s.options.knockOutSeconds, g_s.options.coopScaling ? "ON" : "OFF");
         SendRoster(g_s);
     }
 
@@ -1254,6 +1276,7 @@ namespace mp::lobby
         Compact(g_s);
         ApplyHost(g_s);
         g_s.inGame = true;
+        g_s.levelPlayers = Count(g_s);
         g_s.startLevel = levelIndex;
         g_s.startId++;
         g_s.go = 0;
@@ -1272,6 +1295,7 @@ namespace mp::lobby
         if (g_s.state != State::Hosting || !g_s.inGame)
             return;
         g_s.inGame = false;
+        g_s.levelPlayers = 0;
         g_s.departed.clear();
         Compact(g_s);
         ApplyHost(g_s);
@@ -1326,9 +1350,12 @@ namespace mp::lobby
             if (!host)
                 SendPing(s, now);
         }
-        bool ready = true;
-        if (host)
+        // The I/O thread may already have released this barrier. Peers can reach the next one
+        // before the host's game thread runs again; don't make them wait at the old one twice.
+        bool ready = s.go == id;
+        if (host && !ready)
         {
+            ready = true;
             for (uint32_t slot = 1; slot < MAX_PLAYERS; ++slot)
             {
                 const Member& m = s.members[slot];
@@ -1336,8 +1363,6 @@ namespace mp::lobby
                     ready = false;
             }
         }
-        else
-            ready = s.go == id;
         bool late = now - s.waitSince >= (load ? LOAD_WAIT_MS : CUTSCENE_WAIT_MS);
         if (!ready && !late)
             return true;

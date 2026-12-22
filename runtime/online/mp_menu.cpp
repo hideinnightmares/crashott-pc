@@ -542,7 +542,7 @@ namespace mp::menu
 
         // Lobby (host, at the HUB, in place of the game's HUB menu): its rows after the players. CONTINUE STORY and
         // LEVEL (the save's unlocked levels, 1-20) start the level for everybody.
-        enum LobbyRow { ROW_STORY, ROW_LEVEL, ROW_LOOK, ROW_PASSWORD, ROW_MAX_PLAYERS, ROW_KNOCK_OUT, ROW_CLOSE, LOBBY_ROWS };
+        enum LobbyRow { ROW_STORY, ROW_LEVEL, ROW_LOOK, ROW_PASSWORD, ROW_MAX_PLAYERS, ROW_KNOCK_OUT, ROW_COOP_SCALING, ROW_CLOSE, LOBBY_ROWS };
 
         int LobbyPlayerRows() { return int(lobby::Players().size()); }
 
@@ -616,6 +616,8 @@ namespace mp::menu
                        (o.maxPlayers > lobby::STABLE_PLAYERS ? "  EXPERIMENTAL" : "");
             case ROW_KNOCK_OUT:
                 return std::string(T("KNOCK-OUT TIME", "TEMPO NOCAUTEADO")) + ":  \xC2\xBA " + std::to_string(o.knockOutSeconds) + " s \xC2\xBB";
+            case ROW_COOP_SCALING:
+                return std::string(T("CO-OP SCALING", "ESCALA CO-OP")) + ":  " + (o.coopScaling ? T("ON", "LIGADA") : T("OFF", "DESLIGADA"));
             default: return T("CLOSE SESSION", "ENCERRAR SESSÃO");
             }
         }
@@ -835,7 +837,7 @@ namespace mp::menu
             float listCell = std::min(LIST_CELL, listPitch - 6.0f);
             DrawRoster(v, pal, TOP, true, nullptr, listCell, listPitch);
             float y = TOP + players * listPitch + 10.0f;
-            float pitch = std::clamp((BOTTOM - y) / float(LOBBY_ROWS), 32.0f, ROW_PITCH), cell = std::min(ROW_CELL, pitch - 8.0f);
+            float pitch = std::clamp((BOTTOM - y) / float(LOBBY_ROWS), 28.0f, ROW_PITCH), cell = std::min(ROW_CELL, pitch - 8.0f);
             float cx = VIRTUAL_W * 0.5f;
             for (int row = 0; row < LOBBY_ROWS; row++)
             {
@@ -1482,6 +1484,11 @@ namespace mp::menu
                 static const uint32_t TIMES[] = { 3, 5, 10 };
                 int at = int(std::find(std::begin(TIMES), std::end(TIMES), o.knockOutSeconds) - std::begin(TIMES));
                 o.knockOutSeconds = TIMES[std::clamp(at + change, 0, 2)];
+                lobby::SetOptions(o);
+            }
+            else if (row == ROW_COOP_SCALING && change)
+            {
+                o.coopScaling = !o.coopScaling;
                 lobby::SetOptions(o);
             }
             else if (row == ROW_CLOSE && accept)

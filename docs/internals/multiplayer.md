@@ -284,6 +284,19 @@ arrays). So up to 4 players, all native Crashes, no puppets:
   every 2 s; `CRASH_MP_SPAWN_NAMES=0` keeps the game's. The `DO_SpawnEnemy` enemies' ids (actor +8) do not come from
   that name (the same with other names: the objectives pre-spawn them, `DO_PreSpawnActor`, and the game gives the
   id).
+- **Co-op scaling** (`CO-OP SCALING`, on by default): `ROSTER` v13 carries the switch and the fixed player count
+  for the level. At 2/3/4 players, the effective enemy HP multipliers are 1.35/1.80/2.30, titan stun resistance is
+  1.25/1.50/1.80, and damage from enemies to players is 1.10/1.25/1.40. The host scales raw hits before publishing
+  HP or death; the native maximum and health bar are unchanged. Titan stun still uses `JACK_STUN`.
+  Numeric factors and extra spawns apply only to online sessions with 2–4 players. Direct UDP tests can set
+  `CRASH_MP_COOP_SCALING=0` on both machines for a baseline.
+- **Extra fodder:** while the level builds its objectives, unnamed, unchoreographed fodder in a contiguous spawn
+  batch immediately followed by its group-empty wait can get extra `DO_SpawnEnemy` actions in that same group.
+  The stock spawn action adds them to the pool and the wait sees them. The target is +33%/+50%/+100%, rounded
+  per eligible batch, with a maximum of four extras per batch and 16 per level. IDs come from objective, wave and
+  clone index. `CActionSpawnEnemy` offsets the spawn position by 0.75 units at its stock locator. Clients announce
+  their local extra IDs (`CMF2`); the host sends those actors' snapshots (`CMF1`) once each client has spawned
+  them. A terminal snapshot is retained for any client still catching up.
 - **Menus over the level**: a remote player's pad reads empty while this machine's frontend shows a menu over the
   level (`input::pc::InMenus`: the pause, a tutorial): the frontend takes any controller's buttons, so player 2
   moved player 1's pause.
@@ -664,6 +677,9 @@ PURPLE, BLUE, CYAN, GREEN, YELLOW, BROWN, WHITE (the jacked palette, P2's pale f
   lets everybody go with the roster (`go`), at most 45 s at a level's start and 10 s in it; a member quiet for
   3 s is not waited for. Seen (`mp_cine_host` + `mp_cine_c1` + `mp_cine_c2`): the host waits 1.8 s at 630 for
   the two clients, then the three start NIS01 together and stand at the same places after the host's skip.
+  During the load hold, native actors keep ticking to drain collision trigger queues; AI, objectives and client
+  snapshots wait. Freezing the actor tick let trigger callbacks accumulate and release the shared Crash actor
+  when play resumed. The host also honors releases already sent by its I/O thread if clients advance first.
 - Test: `mp_quit_host` + `mp_quit_c` + `mp_quit_c2` (three windows, the code client quits by its menu, the host
   leaves, then closes the session); `mp_tres_sair` (local, 3 players, EXIT LEVEL to the HUB).
 

@@ -59,6 +59,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -82,6 +83,8 @@ static bool SetNonBlocking(socket_t s) { return fcntl(s, F_SETFL, fcntl(s, F_GET
 extern "C" PPC_FUNC(__imp__sub_82092668);  // CActorManager::vf10 (actors' update)
 extern "C" PPC_FUNC(__imp__sub_82099058);  // CAIManager::vf10
 extern "C" PPC_FUNC(__imp__sub_8220AC38);  // CObjectiveManager::vf10
+extern "C" PPC_FUNC(__imp__sub_82210E78);  // CActionSpawnEnemy constructor
+extern "C" PPC_FUNC(__imp__sub_82210F80);  // CActionSpawnEnemy::vf02
 extern "C" PPC_FUNC(__imp__sub_822210E0);  // CCharacterObject::~CCharacterObject
 extern "C" PPC_FUNC(__imp__sub_8211FD78);  // CJackingBehaviour::AdjustStamina
 extern "C" PPC_FUNC(__imp__sub_82120C08);  // CJackingBehaviour::StartJacking(this, titanActor)
@@ -98,10 +101,14 @@ PPC_EXTERN_FUNC(sub_82145358);             // CPhysicsBehaviour: the teleport me
 PPC_EXTERN_FUNC(sub_82145238);             // CPhysicsBehaviour: type-25 subtype-3 collision-swept soft nudge
 PPC_EXTERN_FUNC(sub_821B2950);             // CCameraManager: removes a camera interest (id, actor, behaviour)
 PPC_EXTERN_FUNC(sub_8222C2D8);             // character drawable (+348): sets its base palette
+PPC_EXTERN_FUNC(sub_82260720);             // resolve the spawn action's locator name
 
 namespace
 {
     constexpr uint32_t MAGIC = 0x434D5031;  // "CMP1"
+    constexpr uint32_t COOP_RECORD_MAGIC = 0x434D4631;  // "CMF1": snapshots for this client's extra fodder
+    constexpr uint32_t COOP_READY_MAGIC = 0x434D4632;   // "CMF2": slot, count, spawned actor IDs
+    constexpr size_t MAX_COOP_FODDER = 16;
     constexpr uint32_t INPUT_MAGIC = 0x434D4932;  // "CMI2"
     // A client player's hit on an actor the host mirrors: magic, slot, sequence, the actor's name (2 words), the
     // delta (float), the strength its stage needed there (float, DAMAGEABLE_STRENGTH). Sent twice (UDP); the host
@@ -168,10 +175,34 @@ namespace
         float m[12]{};     // rows 0-3, xyz
         float hitpoints = -1;
         uint32_t flags = 0;
+        uint32_t frame = 0;  // the extra-fodder stream has a different recipient set, so it orders by host frame
         uint64_t at = 0;   // client: when it came (an actor the host no longer has is forgotten, RECORD_KEEP_MS)
     };
 
     constexpr uint64_t RECORD_KEEP_MS = 3000;  // the host sends every actor at least once a second
+    constexpr uint32_t RECORD_COOP_FODDER = 4;
+
+    uint32_t ControllerType(uint32_t actor)
+    {
+        uint32_t controller = GuestPointer(actor) ? LoadBE32(actor + 0x1C) : 0;
+        return GuestPointer(controller) ? LoadBE32(controller) : 0;
+    }
+
+    bool IsEnemy(uint32_t actor)
+    {
+        switch (ControllerType(actor))
+        {
+        case 0x82017B04:  // NPCBase
+        case 0x82017B8C:  // NPCBaseJackable
+        case 0x82017D5C:  // Fodder
+        case 0x82017E5C:  // Strong
+        case 0x82017F0C:  // Bear
+        case 0x82017CDC:  // Captain
+        case 0x82017C5C:  // Boss
+            return true;
+        }
+        return false;
+    }
 
     // The characters the AI moves: the behaviour controller (actor +0x1C) of an NPCBase (Fodder, the
     // jackable titans, Boss...; private/symbols/rtti.json). Only theirs are mirrored by transform: every
@@ -187,24 +218,7 @@ namespace
             const char* e = getenv("CRASH_MP_MIRROR");
             return e && !strcmp(e, "all");
         }();
-        if (all)
-            return true;
-        uint32_t controller = LoadBE32(actor + 0x1C);
-        if (!GuestPointer(controller))
-            return false;
-        switch (LoadBE32(controller))
-        {
-        case 0x82017B04:  // NPCBase
-        case 0x82017B8C:  // NPCBaseJackable
-        case 0x82017D5C:  // Fodder
-        case 0x82017E5C:  // Strong
-        case 0x82017F0C:  // Bear
-        case 0x82017CDC:  // Captain
-        case 0x82017C5C:  // Boss
-        case 0x8201662C:  // Accessory
-            return true;
-        }
-        return false;
+        return all || IsEnemy(actor) || ControllerType(actor) == 0x8201662C;  // Accessory
     }
 
     struct Net
@@ -228,6 +242,13 @@ namespace
         sockaddr_in clients[mp::MAX_PLAYERS]{};  // host: each client's address (slot 1-7), learnt from its pads
         bool lobbyClient[mp::MAX_PLAYERS]{};     // host: that address came from the lobby: pads from elsewhere are dropped
         uint32_t slot = 0, players = 2;
+        std::atomic<bool> coopScaling{false};
+        std::unordered_set<uint64_t> coopSpawnNames;  // hashes of the extra CActionSpawnEnemy names, per level
+        std::unordered_set<uint64_t> coopActors;
+        std::unordered_set<uint64_t> coopReady[mp::MAX_PLAYERS];
+        std::unordered_map<uint64_t, Record> coopDeaths;
+        uint64_t lastCoopReady = 0;
+        uint64_t coopMissing = 0;
         int hz = 30;
         bool suppressAi = false, suppressObjectives = false;
         uint32_t sequence = 0;
@@ -377,6 +398,22 @@ namespace
         std::deque<uint32_t> stagesDone;
         uint64_t hitsApplied = 0, copyHitsDropped = 0;
     };
+
+    struct CoopScaling
+    {
+        double health, stun, enemyDamage;
+    };
+
+    const CoopScaling* ScalingFor(const Net& n)
+    {
+        static constexpr CoopScaling scaling[] = {
+            {1.35, 1.25, 1.10}, {1.80, 1.50, 1.25}, {2.30, 1.80, 1.40}
+        };
+        uint32_t players = n.players;
+        return n.role != Role::None && players >= 2 && players <= 4 &&
+                       n.coopScaling.load(std::memory_order_relaxed)
+                   ? &scaling[players - 2] : nullptr;
+    }
 
     uint32_t Get32(const uint8_t* p);
 
@@ -542,6 +579,8 @@ namespace
             if (const char* hz = getenv("CRASH_MP_HZ"))
                 n.hz = std::max(1, atoi(hz));
             n.players = mp::Players();
+            const char* scaling = getenv("CRASH_MP_COOP_SCALING");
+            n.coopScaling = !scaling || strcmp(scaling, "0") != 0;
             if (n.role == Role::Client)
             {
                 const char* slot = getenv("CRASH_MP_SLOT");
@@ -679,6 +718,14 @@ namespace
     }
 
     uint32_t JackedTitanOfPlayer(Net& n, uint32_t index) { return JackedTitanOfActor(n, PlayerActor(index)); }
+
+    bool IsRiddenTitan(Net& n, uint32_t actor)
+    {
+        for (uint32_t i = 0; i < n.players; ++i)
+            if (JackedTitanOfPlayer(n, i) == actor)
+                return true;
+        return false;
+    }
 
     // The actor currently controlled by player `index`: its jacked titan if riding, else its Crash.
     uint32_t ActivePlayerActor(Net& n, uint32_t index)
@@ -1095,7 +1142,7 @@ namespace
         r.hitpoints = damageable ? LoadF(LoadBE32(damageable + DAMAGEABLE_HITPOINTS)) : -1.0f;
         if (auto broken = N().brokenUntil.find(r.name); broken != N().brokenUntil.end() && mp::NowMs() < broken->second)
             r.hitpoints = 0.0f;
-        r.flags = 0;
+        r.flags = N().coopActors.count(r.name) ? RECORD_COOP_FODDER : 0;
         for (uint32_t player : mp::PlayerActors())
             if (player == actor)
                 r.flags |= 1;
@@ -1169,6 +1216,55 @@ namespace
         SendToPeers(n, packet.data(), packet.size());
         n.bytes += (packet.size() + 28) * (n.role == Role::Host ? n.players - 1 : 1);  // + IPv4 and UDP headers
         n.packets++;
+    }
+
+    void PackRecord(std::vector<uint8_t>& packet, const Record& r)
+    {
+        Put32(packet, uint32_t(r.name >> 32));
+        Put32(packet, uint32_t(r.name));
+        for (float f : r.m)
+        {
+            uint32_t bits;
+            memcpy(&bits, &f, 4);
+            Put32(packet, bits);
+        }
+        uint32_t bits;
+        memcpy(&bits, &r.hitpoints, 4);
+        Put32(packet, bits);
+        Put32(packet, r.flags);
+    }
+
+    void SendCoopRecords(Net& n, const std::vector<Record>& records)
+    {
+        if (records.empty())
+            return;
+        sockaddr_in clients[mp::MAX_PLAYERS];
+        {
+            std::lock_guard<std::mutex> lock(n.padMutex);
+            memcpy(clients, n.clients, sizeof(clients));
+        }
+        for (uint32_t slot = 1; slot < n.players; ++slot)
+        {
+            if (!clients[slot].sin_addr.s_addr || n.coopReady[slot].empty())
+                continue;
+            std::vector<uint8_t> packet;
+            packet.reserve(HEADER + records.size() * RECORD);
+            Put32(packet, COOP_RECORD_MAGIC);
+            Put32(packet, 0);
+            Put32(packet, 0);  // count
+            Put32(packet, uint32_t(n.frames));
+            uint32_t count = 0;
+            for (const Record& r : records)
+                if (n.coopReady[slot].count(r.name))
+                {
+                    PackRecord(packet, r);
+                    count++;
+                }
+            if (!count)
+                continue;
+            packet[11] = uint8_t(count);  // at most MAX_COOP_FODDER records, under the usual MTU
+            mp::net::SendTo(ntohl(clients[slot].sin_addr.s_addr), ntohs(clients[slot].sin_port), packet.data(), packet.size());
+        }
     }
 
     // The peer's player pad ("CMI1", sequence, the 12-byte XINPUT_GAMEPAD as its game read it): the
@@ -1570,6 +1666,23 @@ namespace
                 ReceiveHit(n, buffer, got, from);
             else if (magic == JACK_MAGIC)
                 ReceiveJack(n, buffer, got, from);
+            else if (magic == COOP_READY_MAGIC && got >= 12)
+            {
+                uint32_t slot = Get32(buffer + 4), count = Get32(buffer + 8);
+                if (slot == 0 || slot >= n.players || count > MAX_COOP_FODDER || got != int(12 + 8 * count))
+                    continue;
+                std::lock_guard<std::mutex> lock(n.padMutex);
+                if (!SameAddress(n.clients[slot], from))
+                    continue;
+                auto& ready = n.coopReady[slot];
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const uint8_t* p = buffer + 12 + 8 * i;
+                    uint64_t id = (uint64_t(Get32(p)) << 32) | Get32(p + 4);
+                    if (n.coopActors.count(id))
+                        ready.insert(id);
+                }
+            }
             else
                 ReceivePad(n, buffer, got, from, arrivedAt);
         }
@@ -1628,6 +1741,75 @@ namespace
     // Installed before the objectives' first update of each level (the counts start again) and checked
     // again every 2 s (a script that defines the function again). CRASH_MP_SPAWN_NAMES=0 (tests): the game's names.
     uint32_t g_levelSerial = 0;
+
+    // NewObjective runs while the level script builds its action lists. Add extras immediately before the
+    // stock group-empty wait, so the spawn pool, group bookkeeping and objective resets all see them.
+    void InstallCoopSpawns(PPCContext& ctx, uint8_t* base, Net& n)
+    {
+        std::string code = std::string("local percent = ") +
+            std::to_string(ScalingFor(n) ? (n.players == 2 ? 33 : n.players == 3 ? 50 : 100) : 0) +
+            R"lua(
+            if mp_coop_objective and NewObjective == mp_coop_objective.wrapper then
+              NewObjective = mp_coop_objective.original
+            end
+            mp_coop_objective = nil
+            if percent == 0 or type(NewObjective) ~= "function" then return end
+
+            local original = NewObjective
+            local fodder = {
+              ["Characters:Chiratta"] = true, ["Characters:Koala"] = true, ["Characters:Monkey"] = true,
+              ["Characters:Rabbit"] = true, ["Characters:Bratgirl"] = true
+            }
+            local registered = 0
+            local wrapper = function(name, level, ...)
+              local objective = original(name, level, unpack(arg))
+              if type(level) ~= "string" or level == "" or not objective then return objective end
+              local proxy, batch, group = {}, {}, nil
+              local valid, wave = true, 0
+              return setmetatable(proxy, { __index = function(_, method)
+                local invoke = objective[method]
+                if type(invoke) ~= "function" then return invoke end
+                if method == "DO_SpawnEnemy" then
+                  return function(_, spawnGroup, actorName, template, locator, animation, power, scripted)
+                    if group == nil then group = spawnGroup end
+                    -- Only verified fodder, without a name, choreography or special spawn behaviour.
+                    if spawnGroup == group and actorName == "" and fodder[template]
+                       and type(locator) == "string" and locator ~= "" and animation == "" and scripted == false then
+                      batch[table.getn(batch) + 1] = {template, locator, power}
+                    else
+                      valid = false
+                    end
+                    return invoke(objective, spawnGroup, actorName, template, locator, animation, power, scripted)
+                  end
+                end
+                return function(_, ...)
+                  if method == "WAIT_NumActorsInGroup" or method == "WAIT_EnemyGroupDead" then
+                    local waitGroup, remaining = arg[1], arg[2]
+                    local count = table.getn(batch)
+                    local empty = method == "WAIT_EnemyGroupDead" or remaining == 0
+                    if valid and empty and group == waitGroup and count >= 2 and count <= 8 then
+                      wave = wave + 1
+                      local extra = math.min(math.floor((count * percent + 50) / 100), 4, 16 - registered)
+                      for i = 1, extra do
+                        local spawn = batch[i]
+                        objective:DO_SpawnEnemy(group, "mp_coop_fodder_" .. name .. "_" .. wave .. "_" .. i,
+                                                spawn[1], spawn[2], "", spawn[3], false)
+                      end
+                      registered = registered + extra
+                    end
+                  end
+                  batch, group, valid = {}, nil, true
+                  return invoke(objective, unpack(arg))
+                end
+              end })
+            end
+            mp_coop_objective = { original = original, wrapper = wrapper }
+            NewObjective = wrapper
+            )lua";
+        std::string error;
+        if (!dev::RunLua(ctx, base, code.c_str(), "mp_coop_spawns", &error))
+            Log("[mp] co-op spawn setup: %s", error.c_str());
+    }
 
     void SpawnNames(PPCContext& ctx, uint8_t* base)
     {
@@ -1750,6 +1932,7 @@ namespace
         std::vector<uint32_t> actors = Actors();
         n.lastActorCount = actors.size();
         std::vector<uint8_t> packet;
+        std::vector<Record> coopRecords;
         uint32_t count = 0;
         auto begin = [&] {
             packet.clear();
@@ -1769,22 +1952,19 @@ namespace
             // hitpoints of whatever can be hit (a breakable's 0).
             if (!(r.flags & 1) && r.hitpoints < 0 && !IsCharacter(actor))
                 continue;
+            if (r.flags & RECORD_COOP_FODDER)
+            {
+                if (r.hitpoints == 0)
+                    n.coopDeaths[r.name] = r;
+                else if (!n.coopDeaths.count(r.name))
+                    coopRecords.push_back(r);
+                continue;
+            }
             auto it = n.sent.find(r.name);
             if (!full && it != n.sent.end() && !Changed(it->second, r))
                 continue;
             n.sent[r.name] = r;
-            Put32(packet, uint32_t(r.name >> 32));
-            Put32(packet, uint32_t(r.name));
-            for (float f : r.m)
-            {
-                uint32_t bits;
-                memcpy(&bits, &f, 4);
-                Put32(packet, bits);
-            }
-            uint32_t bits;
-            memcpy(&bits, &r.hitpoints, 4);
-            Put32(packet, bits);
-            Put32(packet, r.flags);
+            PackRecord(packet, r);
             n.records++;
             if (++count == (MAX_PACKET - HEADER) / RECORD)
             {
@@ -1793,6 +1973,10 @@ namespace
             }
         }
         Flush(n, packet, count);
+        if (full)
+            for (const auto& [id, r] : n.coopDeaths)
+                coopRecords.push_back(r);
+        SendCoopRecords(n, coopRecords);
         n.snapshots++;
         if (mp::Trace() && now - n.lastSyncTrace >= 250)
         {
@@ -1849,22 +2033,33 @@ namespace
                 ReceiveJack(n, buffer, got, from);
                 continue;
             }
-            if (got < int(HEADER) || Get32(buffer) != MAGIC)
+            bool coop = got >= int(HEADER) && Get32(buffer) == COOP_RECORD_MAGIC;
+            if (got < int(HEADER) || (!coop && Get32(buffer) != MAGIC))
             {
                 ReceivePad(n, buffer, got, from, arrivedAt);
                 continue;
             }
             uint32_t sequence = Get32(buffer + 4), count = Get32(buffer + 8);
-            if (n.lastSequence && sequence > n.lastSequence + 1)
-                n.lost += sequence - n.lastSequence - 1;
-            if (sequence > n.lastSequence)
-                n.lastSequence = sequence;
+            if (!coop)
+            {
+                if (n.lastSequence && sequence > n.lastSequence + 1)
+                    n.lost += sequence - n.lastSequence - 1;
+                if (sequence > n.lastSequence)
+                    n.lastSequence = sequence;
+            }
             n.lastPacketAt = mp::NowMs();
             const uint8_t* p = buffer + HEADER;
             for (uint32_t i = 0; i < count && p + RECORD <= buffer + got; ++i, p += RECORD)
             {
                 Record r;
                 r.name = (uint64_t(Get32(p)) << 32) | Get32(p + 4);
+                r.frame = Get32(buffer + 12);
+                if (coop)
+                {
+                    auto previous = n.latest.find(r.name);
+                    if (previous != n.latest.end() && int32_t(r.frame - previous->second.frame) < 0)
+                        continue;
+                }
                 for (int k = 0; k < 12; ++k)
                 {
                     uint32_t bits = Get32(p + 8 + k * 4);
@@ -1913,6 +2108,21 @@ namespace
         n.local.clear();
         for (uint32_t actor : Actors())
             n.local[NameOf(actor)] = actor;
+        uint64_t now = mp::NowMs();
+        if (!n.coopActors.empty() && now - n.lastCoopReady >= 200)
+        {
+            n.lastCoopReady = now;
+            std::vector<uint8_t> packet;
+            Put32(packet, COOP_READY_MAGIC);
+            Put32(packet, n.slot);
+            Put32(packet, uint32_t(n.coopActors.size()));
+            for (uint64_t id : n.coopActors)
+            {
+                Put32(packet, uint32_t(id >> 32));
+                Put32(packet, uint32_t(id));
+            }
+            SendToPeers(n, packet.data(), packet.size());
+        }
         // The host's stages (another player's hit took an actor to 0): landed here as that hit, once each; the
         // records' 0 for it (BROKEN_HOLD_MS) is then not applied again.
         for (const Net::Stage& stage : n.stages)
@@ -1953,6 +2163,14 @@ namespace
             auto it = n.local.find(name);
             if (it == n.local.end())
             {
+                if (r.flags & RECORD_COOP_FODDER)
+                {
+                    // A zero can outlive the local body. A living record is sent after this client
+                    // has announced its matching spawn.
+                    if (r.hitpoints == 0)
+                        continue;
+                    n.coopMissing++;
+                }
                 n.missing++;
                 continue;
             }
@@ -2022,7 +2240,7 @@ namespace
             TracePlayers("client", n.lastSyncTrace);
             TraceEnemies("client", n.lastSyncTrace);
         }
-        uint64_t now = mp::NowMs();
+        now = mp::NowMs();
         if (now - n.lastStats >= 5000)
         {
             const Record* player = nullptr;
@@ -2036,6 +2254,10 @@ namespace
                 (unsigned long long)n.received, n.lost, player ? player->m[9] : 0.f, player ? player->m[10] : 0.f,
                 player ? player->m[11] : 0.f, (unsigned long long)n.teleports, (unsigned long long)n.hitpointsApplied,
                 (unsigned long long)n.damageDropped, n.maxDrift, (unsigned long long)n.characterSnaps);
+            if (mp::Trace() && !n.coopActors.empty())
+                Log("[mp] client: %zu co-op fodder IDs spawned, %llu without a local actor",
+                    n.coopActors.size(), (unsigned long long)n.coopMissing);
+            n.coopMissing = 0;
             n.teleports = n.hitpointsApplied = n.damageDropped = 0;
             n.maxDrift = 0;
             n.characterSnaps = 0;
@@ -2144,6 +2366,21 @@ namespace mp
         n.damageables[actor] = damageable;
         if (n.role == Role::None)
             return delta;
+        const CoopScaling* scaling = delta < 0 && (damager || n.applyingHit) && !n.applyingHitpoints
+                                         ? ScalingFor(n) : nullptr;
+        bool scaledEnemy = scaling && IsEnemy(actor) && !IsRiddenTitan(n, actor);
+        if (n.role == Role::Host && scaling)
+        {
+            double raw = delta;
+            // Keep native max HP and fractions, so absolute snapshots still drive the stock health bar.
+            if (scaledEnemy)
+                delta /= scaling->health;
+            else if (IsEnemy(damager) && !IsRiddenTitan(n, damager) && (IsPlayerActor(actor) || IsRiddenTitan(n, actor)))
+                delta *= scaling->enemyDamage;
+            if (Trace() && delta != raw)
+                Log("[mp] scaling: %up %s %08X damage %.3f -> %.3f", n.players, scaledEnemy ? "enemy" : "player",
+                    uint32_t(NameOf(actor)), -raw, -delta);
+        }
         if (Trace() && delta < 0)
             Log("[mp] %s: %08X takes %.1f (hitpoints %.1f)%s", n.role == Role::Host ? "host" : "client", uint32_t(NameOf(actor)),
                 -delta, LoadF(LoadBE32(damageable + DAMAGEABLE_HITPOINTS)), n.applyingHitpoints ? " from the host" : "");
@@ -2162,9 +2399,22 @@ namespace mp
             float hitpoints = LoadF(LoadBE32(damageable + DAMAGEABLE_HITPOINTS));
             if (hitpoints > 0 && hitpoints + float(delta) <= 0)
             {
-                n.brokenUntil[NameOf(actor)] = NowMs() + BROKEN_HOLD_MS;
+                uint64_t id = NameOf(actor);
+                n.brokenUntil[id] = NowMs() + BROKEN_HOLD_MS;
+                if (n.coopActors.count(id))
+                {
+                    Record& death = n.coopDeaths[id];
+                    death.name = id;
+                    death.flags = RECORD_COOP_FODDER;
+                    death.hitpoints = 0;
+                    uint32_t xf = LoadBE32(actor + 44);
+                    if (GuestPointer(xf))
+                        for (int row = 0; row < 4; ++row)
+                            for (int c = 0; c < 3; ++c)
+                                death.m[row * 3 + c] = LoadF(xf + row * 16 + c * 4);
+                }
                 if (!IsPlayerActor(actor))
-                    SendStage(n, NameOf(actor), n.applyingHit ? n.hitSlot : ~0u, LoadF(damageable + DAMAGEABLE_STRENGTH));
+                    SendStage(n, NameOf(actor), n.applyingHit && !scaledEnemy ? n.hitSlot : ~0u, LoadF(damageable + DAMAGEABLE_STRENGTH));
             }
         }
         if (n.role != Role::Client || delta >= 0 || n.applyingHitpoints)
@@ -2174,13 +2424,19 @@ namespace mp
         for (uint32_t i = 0; i < MAX_PLAYERS; ++i)
             if (PlayerActor(i) == actor && HitpointsHeld(i))
                 return delta;
-        if (!n.latest.count(NameOf(actor)))
+        if (!scaledEnemy && !n.latest.count(NameOf(actor)))
             return delta;
         // This machine's player's own hit (on foot or riding a titan): it lands here now and goes to the host.
         uint32_t localActive = ActivePlayerActor(n, 0);
         if (damager && (damager == PlayerActor(0) || damager == localActive) && !IsPlayerActor(actor))
         {
             uint64_t name = NameOf(actor), now = NowMs();
+            if (scaledEnemy)
+            {
+                // The host scales this raw hit once and publishes the result, including lethal hits.
+                SendHit(n, name, float(delta), LoadF(damageable + DAMAGEABLE_STRENGTH));
+                return 0.0;
+            }
             n.predictedUntil[name] = now + PREDICTED_MS;
             float hitpoints = LoadF(LoadBE32(damageable + DAMAGEABLE_HITPOINTS));
             if (hitpoints > 0 && hitpoints + float(delta) <= 0)
@@ -2192,6 +2448,24 @@ namespace mp
         }
         n.damageDropped++;
         return 0.0;
+    }
+
+    double ScaleStaminaLoss(uint32_t jackingBehaviour, double delta)
+    {
+        if (delta >= 0 || !Enabled() || !GuestPointer(jackingBehaviour))
+            return delta;
+        Net& n = N();
+        const CoopScaling* scaling = !n.applyingJack ? ScalingFor(n) : nullptr;
+        if (!scaling)
+            return delta;
+        uint32_t actor = LoadBE32(jackingBehaviour + BEHAVIOUR_ACTOR);
+        if (!IsEnemy(actor) || IsRiddenTitan(n, actor))
+            return delta;
+        double adjusted = delta / scaling->stun;
+        if (Trace())
+            Log("[mp] scaling: %up titan %08X stamina loss %.3f -> %.3f", n.players,
+                uint32_t(NameOf(actor)), -delta, -adjusted);
+        return adjusted;
     }
 
     void StaminaChanged(uint32_t jackingBehaviour, double delta, uint32_t stateBefore, uint32_t stateAfter)
@@ -2891,7 +3165,23 @@ namespace mp
         Log("[mp] net: level up as %s, player %u of %u", n.role == Role::Host ? "host" : "client", n.slot + 1, n.players);
     }
 
-    void LevelLoaded() { g_levelSerial++; }
+    void LevelLoaded(PPCContext& ctx, uint8_t* base)
+    {
+        g_levelSerial++;
+        static bool wasScaling = false;
+        if (!Enabled() && !wasScaling)
+            return;
+        Net& n = N();
+        n.coopSpawnNames.clear();
+        n.coopActors.clear();
+        n.coopDeaths.clear();
+        for (auto& ready : n.coopReady)
+            ready.clear();
+        bool scaling = Enabled() && ScalingFor(n);
+        if (scaling || wasScaling)
+            InstallCoopSpawns(ctx, base, n);
+        wasScaling = scaling;
+    }
 
     void NetTick(PPCContext& ctx, uint8_t* base)
     {
@@ -2925,10 +3215,9 @@ namespace mp
 // CActorManager::vf10: the actors' update; on a client the host's transforms go in right after it.
 PPC_FUNC(sub_82092668)
 {
-    if (mp::Online() && mp::menu::HoldingWorld())
-        return;
+    // Collision still runs during the load barrier; the actor tick must process its trigger queues.
     __imp__sub_82092668(ctx, base);
-    if (mp::Enabled() && N().role == Role::Client)
+    if (mp::Enabled() && N().role == Role::Client && !mp::menu::HoldingWorld())
         ClientApply(ctx, base, N());
 }
 
@@ -2957,6 +3246,50 @@ PPC_FUNC(sub_8220AC38)
     if (mp::Online())
         SpawnNames(ctx, base);
     __imp__sub_8220AC38(ctx, base);
+}
+
+PPC_FUNC(sub_82210E78)
+{
+    uint32_t action = ctx.r3.u32, name = ctx.r5.u32;
+    bool extra = mp::Online() && GuestPointer(name) &&
+                 !strncmp(reinterpret_cast<const char*>(g_memory.Translate(name)), "mp_coop_fodder_", 15);
+    __imp__sub_82210E78(ctx, base);
+    if (extra)
+        N().coopSpawnNames.insert((uint64_t(LoadBE32(action + 52)) << 32) | LoadBE32(action + 56));
+}
+
+PPC_FUNC(sub_82210F80)
+{
+    uint32_t action = ctx.r3.u32;
+    if (!mp::Online() || !N().coopSpawnNames.count((uint64_t(LoadBE32(action + 52)) << 32) | LoadBE32(action + 56)))
+    {
+        __imp__sub_82210F80(ctx, base);
+        return;
+    }
+    // Point the native spawn at a nearby position using the same locator, room and orientation.
+    PPCContext lookup = ctx;
+    lookup.r3.u64 = action + 60;
+    sub_82260720(lookup, base);
+    uint32_t locator = lookup.r3.u32;
+    float x = 0;
+    if (GuestPointer(locator))
+    {
+        x = LoadF(locator + 152);
+        StoreF(locator + 152, x + 0.75f);
+    }
+    __imp__sub_82210F80(ctx, base);
+    if (GuestPointer(locator))
+        StoreF(locator + 152, x);
+    uint32_t actor = LoadBE32(action + 12);
+    if (ControllerType(actor) != 0x82017D5C)
+        return;
+    uint64_t id = NameOf(actor);
+    Net& n = N();
+    n.coopActors.insert(id);
+    n.coopDeaths.erase(id);
+    if (mp::Trace())
+        Log("[mp] co-op fodder %08X:%08X spawned (locator offset %.2f)", uint32_t(id >> 32), uint32_t(id),
+            GuestPointer(locator) ? 0.75 : 0.0);
 }
 
 // CJackingBehaviour::StartJacking(this, titanActor): preserve the titan's original pre-jack network ID
@@ -3075,6 +3408,8 @@ namespace mp::net
 
     bool IsOpen() { return N().sock != INVALID_SOCKET; }
     int LocalPort() { return N().localPort; }
+
+    void SetCoopScaling(bool enabled) { N().coopScaling.store(enabled, std::memory_order_relaxed); }
 
     void SetRole(Role role, uint32_t slot, uint32_t players, uint32_t hostIp, int hostPort)
     {

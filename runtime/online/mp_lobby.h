@@ -66,6 +66,7 @@ namespace mp::lobby
     {
         uint32_t maxPlayers = STABLE_PLAYERS;  // 2-8; 5-8 experimental
         uint32_t knockOutSeconds = 5;       // 3, 5 or 10: how long a knocked-out player lies
+        bool coopScaling = true;
     };
 
     // Menu side (any thread).

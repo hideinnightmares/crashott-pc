@@ -104,7 +104,7 @@ namespace mp
     void NetTick(PPCContext& ctx, uint8_t* base);
     // dev/dev_skins.cpp's CStreamManager::vf05 hook: a level load (the names of the actors spawned in it
     // start again, the same on every machine).
-    void LevelLoaded();
+    void LevelLoaded(PPCContext& ctx, uint8_t* base);
     // The UDP socket, opened by CRASH_MP_ROLE at startup or by the lobby (mp_lobby.cpp). One I/O thread
     // owns its receiving: lobby packets ("CML1") go to lobby::OnPacket on that thread, the rest is queued
     // for the game thread. Addresses are IPv4, host byte order.
@@ -118,6 +118,7 @@ namespace mp
         // The game's role in the session: the slot this machine plays, the player count, and for a
         // client the host's address (a host learns its clients' from their packets, SetClientAddress).
         void SetRole(Role role, uint32_t slot, uint32_t players, uint32_t hostIp, int hostPort);
+        void SetCoopScaling(bool enabled);
         void SetClientAddress(uint32_t slot, uint32_t ip, int port);
         void SendTo(uint32_t ip, int port, const void* data, size_t size);
         void SendRaw(uint32_t ip, int port, const void* data, size_t size);  // bypasses virtual relay routing
@@ -139,6 +140,7 @@ namespace mp
     // the host mirrors land here at once and go to the host (HIT packets); its other damage to them is 0
     // (the host's hitpoints come instead); on the host a remote player's copy deals none.
     double Hitpoints(uint32_t damageable, double delta, uint32_t damager);
+    double ScaleStaminaLoss(uint32_t jackingBehaviour, double delta);
     // CJackingBehaviour::AdjustStamina (dev/dev_cheats.cpp's hook on sub_8211FD78): learns each actor's
     // jacking behaviour and broadcasts a STUN event when a titan becomes stunned (state -> 2).
     void StaminaChanged(uint32_t jackingBehaviour, double delta, uint32_t stateBefore, uint32_t stateAfter);
